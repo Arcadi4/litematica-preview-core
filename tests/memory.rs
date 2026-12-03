@@ -176,9 +176,12 @@ fn sparse_preview_avoids_dense_volume_and_explicit_decode_avoids_a_second_array(
         // The 512-wide fixture has 2 MiB of packed words alone. Neither those
         // words nor the complete decompressed NBT may survive a streaming scan.
         // The cached pack and three visible blocks need only bounded scratch.
+        // Nucleation 0.14 inflates its embedded blockpedia table on the first
+        // lookup and retains it for the process (~240 KiB), so the first preview
+        // sits near 1.25 MiB. The budget stays below the 2 MiB packed array.
         assert!(
-            peak <= 1024 * 1024,
-            "sparse {width}x32x{width} preview: {peak} peak allocated bytes exceeds 1 MiB"
+            peak <= 1536 * 1024,
+            "sparse {width}x32x{width} preview: {peak} peak allocated bytes exceeds 1.5 MiB"
         );
     }
 
