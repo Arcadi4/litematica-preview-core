@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-nucleation = { version = "0.12", default-features = false, features = [
+nucleation = { version = "0.14", default-features = false, features = [
   "meshing",
 ] }
 schematic-mesher = "0.2"
