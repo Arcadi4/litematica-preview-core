@@ -32,13 +32,13 @@ impl<'a> MeshStream<'a> {
         current()?;
         let mut chunks = ChunkMeshes::from_source(&source.source, pack, config, current)?;
         let packer = BatchPacker::new(
-            Texture {
+            Some(Texture {
                 index: 0,
                 width: chunks.atlas_width(),
                 height: chunks.atlas_height(),
                 pixels: chunks.take_atlas_pixels(),
                 repeat: false,
-            },
+            }),
             source.block_count(),
             source.block_entity_count(),
             f32::INFINITY,
@@ -58,7 +58,13 @@ impl<'a> MeshStream<'a> {
 
     /// Transfer the atlas pixels once. Subsequent calls return empty pixels.
     pub fn take_atlas(&mut self) -> Texture {
-        self.packer.take_atlas()
+        self.packer.take_atlas().unwrap_or_else(|| Texture {
+            index: 0,
+            width: self.chunks.atlas_width(),
+            height: self.chunks.atlas_height(),
+            pixels: Vec::new(),
+            repeat: false,
+        })
     }
 
     pub fn next(

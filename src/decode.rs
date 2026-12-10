@@ -21,7 +21,7 @@ mod bounded_nbt;
 #[path = "litematic.rs"]
 mod litematic;
 #[path = "mca.rs"]
-mod mca;
+pub(crate) mod mca;
 #[path = "schematic.rs"]
 mod schematic;
 #[path = "structure_nbt.rs"]

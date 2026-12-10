@@ -15,7 +15,7 @@ caller. Consumers upload the buffers without repacking vertices or indices.
 
 ```toml
 [dependencies]
-litematica-preview-core = "0.1.2"
+litematica-preview-core = "0.2.0"
 ```
 
 `load_chunks` is the main entry point: it decodes input, meshes it against a
@@ -47,6 +47,51 @@ it and a resource pack to produce independently owned batches through a bounded
 worker window. Call `take_atlas` to upload the atlas before meshing, or let the
 first nonempty batch deliver it. `decode` remains available for callers that
 need a dense schematic. Content decoding uses bounded readers.
+
+### Region streaming
+
+A `RegionSession` reads a set of Anvil region files lazily and meshes requested
+spatial chunks on demand, so a viewer can load and unload chunks as the camera
+moves. All coordinates stay absolute. Build one `PackAtlas` per composed pack
+stack; its tiles never move, so resident batches keep their UVs as new regions
+enter.
+
+```rust
+use litematica_preview_core::{
+    PackAtlas, PreviewOptions, RegionSession, RegionSessionOptions, RegionStep,
+};
+use nucleation::formats::limits::DecodeLimits;
+
+let atlas = PackAtlas::build(&pack, 8_192)?;
+let mut session = RegionSession::open(
+    &paths,
+    &pack,
+    atlas,
+    RegionSessionOptions {
+        preview: PreviewOptions { chunk_size: Some(32), ..PreviewOptions::default() },
+        limits: DecodeLimits::default(),
+    },
+    &|| Ok(()),
+)?;
+session.request(&[(0, 0, 0), (1, 0, 0)]);
+while let RegionStep::Batch(batch) = session.step(&|| Ok(()))? {
+    // Upload batch; session.release(chunks) frees its geometry.
+}
+session.release(&[(0, 0, 0)]);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The session parses `r.<x>.<z>.mca` names itself; other paths and unreadable
+region files are skipped and reported through `take_warnings`, and a corrupt
+peer never fails the stream. Region headers and file descriptors are loaded on
+demand with a small descriptor LRU, so a world with thousands of regions does
+not exhaust the host's file limit. Headers refresh when a file's length or
+modification time changes, but new region files are not discovered
+mid-session; preview a world while it is closed in Minecraft. Decoded source columns are cached in a bounded
+64-column LRU independent of which mesh chunks are resident, so a re-request
+re-decodes instead of pinning memory. `take_atlas` hands the atlas pixels to
+the host once; `resident_bytes` counts decoded columns, resident geometry,
+session-level greedy textures and the uploaded atlas.
 
 ### Upload format
 
@@ -103,7 +148,7 @@ receives:
 
 ```bash
 cargo package --locked --allow-dirty
-cargo test --manifest-path target/package/litematica-preview-core-0.1.2/Cargo.toml --lib --locked
+cargo test --manifest-path target/package/litematica-preview-core-0.2.0/Cargo.toml --lib --locked
 ```
 
 ## License

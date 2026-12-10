@@ -19,7 +19,7 @@ use super::EntityInstance;
 /// distinct model inheritance chain resolves and merges once for the build
 /// instead of once per palette state; the blockstate side is a lookup plus a
 /// property match, which is the same work `resolve_block` would do.
-pub(super) fn atlas_only(
+pub(crate) fn atlas_only(
     pack: &ResourcePack,
     resolver: &ModelResolver,
     block: &InputBlock,
@@ -52,7 +52,7 @@ pub(super) fn atlas_only(
 }
 
 /// How a palette state meets water.
-pub(super) enum Wet {
+pub(crate) enum Wet {
     Dry,
     /// A water or lava block.
     Fluid,
@@ -60,7 +60,7 @@ pub(super) enum Wet {
     Waterlogged(InputBlock),
 }
 
-pub(super) fn wet(block: &InputBlock) -> Wet {
+pub(crate) fn wet(block: &InputBlock) -> Wet {
     if liquid::FluidState::from_block(block).is_some() {
         return Wet::Fluid;
     }
@@ -82,31 +82,39 @@ enum Pass {
 }
 
 /// The borrowed inputs for one mesh build, named at the call site.
-pub(super) struct MeshParams<'a> {
-    pub(super) pack: &'a ResourcePack,
-    pub(super) config: &'a MesherConfig,
-    pub(super) shared_atlas: &'a TextureAtlas,
-    pub(super) palette: &'a [InputBlock],
-    pub(super) atlas_only: &'a [bool],
-    pub(super) wet: &'a [Wet],
-    pub(super) blocks: &'a [(BlockPosition, u32)],
-    pub(super) context: &'a [(BlockPosition, &'a InputBlock)],
-    pub(super) entities: &'a [EntityInstance],
-    pub(super) bounds: BoundingBox,
+pub(crate) struct MeshParams<'a> {
+    pub(crate) pack: &'a ResourcePack,
+    pub(crate) config: &'a MesherConfig,
+    pub(crate) shared_atlas: &'a TextureAtlas,
+    pub(crate) palette: &'a [InputBlock],
+    pub(crate) atlas_only: &'a [bool],
+    /// Sign-board flags, one per palette entry, precomputed by the caller.
+    pub(crate) plain: Option<&'a [bool]>,
+    pub(crate) wet: &'a [Wet],
+    pub(crate) blocks: &'a [(BlockPosition, u32)],
+    pub(crate) context: &'a [(BlockPosition, &'a InputBlock)],
+    pub(crate) entities: &'a [EntityInstance],
+    pub(crate) bounds: BoundingBox,
+    /// Point refs the shared atlas cannot know about at the missing tile
+    /// instead of repacking. Sessions need this; other callers keep the strict
+    /// "no late atlas change" behavior.
+    pub(crate) alias_missing_refs: bool,
 }
 
-pub(super) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
+pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
     let MeshParams {
         pack,
         config,
         shared_atlas,
         palette,
         atlas_only,
+        plain: plain_flags,
         wet,
         blocks,
         context,
         entities,
         bounds,
+        alias_missing_refs,
     } = params;
     // All halo entries participate in neighbor queries; only `blocks` are emitted.
     if config.cull_hidden_faces {
@@ -140,7 +148,14 @@ pub(super) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
     // Board text never reaches the mesher, so it keeps the plain board tile.
     // The stripped copies live once per palette entry, and the glyph pass
     // below draws the characters from the shared font tile.
-    let plain: Vec<Option<InputBlock>> = palette.iter().map(super::sign_board::strip).collect();
+    let plain: Vec<Option<InputBlock>> = match plain_flags {
+        Some(flags) => palette
+            .iter()
+            .zip(flags)
+            .map(|(block, &board)| board.then(|| super::sign_board::strip(block)).flatten())
+            .collect(),
+        None => palette.iter().map(super::sign_board::strip).collect(),
+    };
     let mut boards: Vec<(BlockPosition, usize)> = Vec::new();
     // A second builder is only needed for cutout/missing-texture states in greedy
     // mode. Finish each builder before starting the next to bound scratch memory.
@@ -195,12 +210,18 @@ pub(super) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         // Hand the mesher a pixel-free atlas copy: it only reads atlas regions
         // to place UVs, and the pixel storage already reached the host as the
         // shared RGBA pixels, so a queued batch never holds a second copy.
-        let supplied = output.atlas;
+        let supplied = if alias_missing_refs {
+            alias_missing(output.atlas, builder.texture_refs(), shared_atlas)
+        } else {
+            output.atlas
+        };
         let (opaque, cutout, transparent, atlas, materials, _) = builder
             .build(Some(supplied))
             .map_err(|error| error.to_string())?;
         // `build(Some)` can silently repack when a generated texture was missed.
-        validate_atlas(shared_atlas, &atlas)?;
+        if !alias_missing_refs {
+            validate_atlas(shared_atlas, &atlas)?;
+        }
         output.atlas = atlas;
         append_layer(&mut output.opaque, opaque)?;
         append_layer(&mut output.cutout, cutout)?;
@@ -230,10 +251,21 @@ pub(super) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
             builder
                 .add_block(entity.cell, &palette[entity.index as usize])
                 .map_err(|error| error.to_string())?;
+            let supplied_atlas = if alias_missing_refs {
+                alias_missing(
+                    std::mem::replace(&mut supplied, TextureAtlas::empty()),
+                    builder.texture_refs(),
+                    shared_atlas,
+                )
+            } else {
+                std::mem::replace(&mut supplied, TextureAtlas::empty())
+            };
             let (mut opaque, mut cutout, mut transparent, atlas, _, _) = builder
-                .build(Some(supplied))
+                .build(Some(supplied_atlas))
                 .map_err(|error| error.to_string())?;
-            validate_atlas(shared_atlas, &atlas)?;
+            if !alias_missing_refs {
+                validate_atlas(shared_atlas, &atlas)?;
+            }
             supplied = atlas;
             for layer in [&mut opaque, &mut cutout, &mut transparent] {
                 translate_layer(layer, entity.offset);
@@ -294,22 +326,41 @@ fn validate_culler_grid(context: &[(BlockPosition, &InputBlock)]) -> Result<(), 
     Ok(())
 }
 
+/// Point texture references the shared atlas cannot know about (patterned
+/// banners, mob skins) at the missing tile. The mesher then never repacks the
+/// atlas and every resident batch keeps its UVs.
+fn alias_missing(
+    mut atlas: TextureAtlas,
+    refs: &std::collections::HashSet<String>,
+    shared: &TextureAtlas,
+) -> TextureAtlas {
+    let sentinel = super::atlas::missing_region(shared).copied();
+    if let Some(sentinel) = sentinel {
+        for path in refs {
+            if !atlas.contains(path) {
+                atlas.regions.insert(path.clone(), sentinel.clone());
+            }
+        }
+    }
+    atlas
+}
+
 fn validate_atlas(shared: &TextureAtlas, actual: &TextureAtlas) -> Result<(), String> {
+    let differing = shared.regions.iter().find(|(path, region)| {
+        actual.get_region(path).is_none_or(|actual| {
+            [actual.u_min, actual.v_min, actual.u_max, actual.v_max]
+                != [region.u_min, region.v_min, region.u_max, region.v_max]
+        })
+    });
     if !actual.pixels.is_empty()
         || actual.width != shared.width
         || actual.height != shared.height
-        || actual.regions.len() != shared.regions.len()
-        || shared.regions.iter().any(|(path, region)| {
-            actual.get_region(path).is_none_or(|actual| {
-                [actual.u_min, actual.v_min, actual.u_max, actual.v_max]
-                    != [region.u_min, region.v_min, region.u_max, region.v_max]
-            })
-        })
+        || differing.is_some()
     {
-        return Err(
-            "A mesh chunk changed the shared texture atlas; texture discovery is incomplete."
-                .into(),
-        );
+        return Err(format!(
+            "A mesh chunk changed the shared texture atlas; texture discovery is incomplete ({}).",
+            differing.map_or("no missing key", |(path, _)| path.as_str()),
+        ));
     }
     Ok(())
 }

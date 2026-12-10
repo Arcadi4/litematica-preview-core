@@ -63,7 +63,7 @@ pub struct MeshBatch {
 }
 
 pub(crate) struct BatchPacker {
-    atlas: Texture,
+    atlas: Option<Texture>,
     // A stream borrows one immutable resource pack. A texture path therefore
     // identifies the same image across chunks, without retaining PNGs or pixels.
     textures: HashMap<String, u32>,
@@ -74,7 +74,7 @@ pub(crate) struct BatchPacker {
 
 impl BatchPacker {
     pub(crate) fn new(
-        atlas: Texture,
+        atlas: Option<Texture>,
         block_count: i64,
         block_entity_count: i64,
         max_quantized_extent: f32,
@@ -88,14 +88,14 @@ impl BatchPacker {
         }
     }
 
-    pub(crate) fn take_atlas(&mut self) -> Texture {
-        Texture {
-            index: 0,
-            width: self.atlas.width,
-            height: self.atlas.height,
-            pixels: std::mem::take(&mut self.atlas.pixels),
-            repeat: false,
-        }
+    pub(crate) fn take_atlas(&mut self) -> Option<Texture> {
+        self.atlas.take()
+    }
+
+    /// Report running source totals with each packed batch.
+    pub(crate) fn set_source_counts(&mut self, block_count: i64, block_entity_count: i64) {
+        self.block_count = block_count;
+        self.block_entity_count = block_entity_count;
     }
 
     pub(crate) fn pack(&mut self, mut mesh: MeshOutput) -> Result<MeshBatch, String> {
@@ -191,8 +191,18 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if part_count != 0 && !self.atlas.pixels.is_empty() {
-            batch.textures.push(self.take_atlas());
+        if part_count != 0
+            && let Some(atlas) = &mut self.atlas
+            && !atlas.pixels.is_empty()
+        {
+            let pixels = std::mem::take(&mut atlas.pixels);
+            batch.textures.push(Texture {
+                index: 0,
+                width: atlas.width,
+                height: atlas.height,
+                pixels,
+                repeat: false,
+            });
         }
         append_layer(&mut batch, mesh.opaque, 0, 0)?;
         append_layer(&mut batch, mesh.cutout, 0, 1)?;

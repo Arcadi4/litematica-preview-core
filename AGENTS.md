@@ -6,7 +6,8 @@ Shared Rust library `litematica-preview-core` (`litematica_preview_core`) behind
 package root; there is no workspace and no app code.
 
 - `src/`: bounded readers (`decode.rs`, `litematic.rs`, `litematic_stream.rs`,
-  `mca.rs`, `schematic.rs`, `structure_nbt.rs`, `bounded_nbt.rs`), meshing
+  `mca.rs`, `schematic.rs`, `structure_nbt.rs`, `bounded_nbt.rs`), region
+  sessions (`regions/`), meshing
   (`meshing.rs`, `meshing/atlas.rs`, `meshing/builder.rs`), worker fan-out
   (`parallel.rs`), upload-ready batch preparation (`batch.rs`), and the chunked
   public API (`stream.rs`, `lib.rs`).
@@ -70,5 +71,21 @@ There is no Node.js tooling; every task is a cargo command.
   centred. Plain board text draws at 40% of its dye; a glowing board fills with
   the dye over an outline of that shade, or warm white (`0xFFF0EBCC`) when the
   dye is black.
+- `RegionSession` keeps region files open and meshes requested spatial chunks
+  on demand. It uses one `PackAtlas` for its lifetime: the atlas is built from
+  every block model, block/entity/particle texture and the missing sentinel, and
+  mesh-time references absent from it alias that sentinel instead of repacking.
+  Repacking would move every resident batch's UVs. Coordinates are absolute.
+  Decoded chunks store `u16` session palette indices per absolute 16-high
+  section (index 0 is air), and a mesh chunk gathers only the sections
+  intersecting its bounds plus one halo block. Residency never pins decoded
+  columns: they live in a bounded 64-column LRU and a re-request re-decodes.
+  Releasing a mesh chunk frees only its geometry;
+  `resident_bytes` is an incremental O(1) sum over columns, batches,
+  session-level greedy textures (counted once) and the uploaded atlas pixels.
+  Region paths are indexed without opening; headers and an eight-file
+  descriptor LRU load on demand and refresh when length or mtime changes.
+  Entity MCA files are not joined yet, and new region files are not discovered
+  mid-session, so preview a world while it is closed in Minecraft.
 - `panic = "unwind"` is required: hosts recover from a panic in this crate, so a
   malformed schematic must not terminate their process or poison a cached pack.

@@ -12,16 +12,38 @@ pub(super) fn position_dependent(block: &InputBlock) -> bool {
     block.properties.contains_key("inventory")
 }
 
+/// The mesher's canonical missing-texture key. Never infer it from a name scan.
+pub(crate) const MISSING_TILE: &str = "__missing__";
+
+pub(crate) fn missing_region(atlas: &TextureAtlas) -> Option<&AtlasRegion> {
+    atlas.regions.get(MISSING_TILE)
+}
+
 /// The input contains unique static states and actual dynamic/entity positions.
 /// Only one representative's geometry and temporary atlas are alive at a time;
 /// retained storage consists of unique tiles followed by the final shared atlas.
-pub(super) fn build<'a>(
+pub(crate) fn build<'a>(
     pack: &ResourcePack,
     config: &MesherConfig,
     blocks: impl Iterator<Item = (BlockPosition, &'a InputBlock)>,
 ) -> Result<TextureAtlas, String> {
-    // Discovery must not duplicate a potentially large prebuilt atlas.
-    let discovery = MesherConfig {
+    let mut tiles = TileSet::new(pack, config)?;
+    let mut boards = false;
+    for (pos, block) in blocks {
+        if !config.include_air && block.is_air() {
+            continue;
+        }
+        boards |= tiles.add(pack, pos, block)?;
+    }
+    if boards {
+        tiles.add_font(pack);
+    }
+    tiles.pack(config.atlas_max_size)
+}
+
+/// Discovery must not duplicate a potentially large prebuilt atlas.
+fn discovery_config(config: &MesherConfig) -> MesherConfig {
+    MesherConfig {
         cull_hidden_faces: false,
         cull_occluded_blocks: false,
         ambient_occlusion: false,
@@ -36,35 +58,69 @@ pub(super) fn build<'a>(
         ao_intensity: config.ao_intensity,
         sky_light_level: config.sky_light_level,
         enable_particles: config.enable_particles,
-    };
-    let mut tiles = Vec::new();
-    let mut discovered = HashSet::new();
+    }
+}
 
-    // `MeshBuilder` provides the canonical missing-texture sentinel, which
-    // differs from `TextureData::placeholder()` and is required for empty inputs.
-    let (_, _, _, missing, _, _) = MeshBuilder::new(pack, &discovery, None, None, None)
-        .build(None)
-        .map_err(|error| error.to_string())?;
-    collect_tiles(missing, &mut tiles, &mut discovered)?;
+/// The tiles one shared atlas needs, discovered one representative at a time.
+///
+/// A tile is keyed by its texture path, so repeated discovery costs a lookup
+/// rather than a second copy. Callers that build a pack-wide atlas keep one
+/// set across every state and pack it once.
+pub(crate) struct TileSet {
+    discovery: MesherConfig,
+    padding: u32,
+    tiles: Vec<(String, TextureData)>,
+    discovered: HashSet<String>,
+    /// Texture references a model produced that have no tile. They alias the
+    /// missing-texture sentinel so a prebuilt atlas is never repacked.
+    missing: HashSet<String>,
+    /// Texture paths added only to make the atlas exhaustive.
+    extras: HashSet<String>,
+}
 
-    let mut boards = false;
-    for (pos, block) in blocks {
-        if !discovery.include_air && block.is_air() {
-            continue;
-        }
+impl TileSet {
+    /// Start with the mesher's canonical missing-texture sentinel, which
+    /// differs from `TextureData::placeholder()` and is required for empty
+    /// inputs.
+    pub(crate) fn new(pack: &ResourcePack, config: &MesherConfig) -> Result<Self, String> {
+        let discovery = discovery_config(config);
+        let (_, _, _, missing, _, _) = MeshBuilder::new(pack, &discovery, None, None, None)
+            .build(None)
+            .map_err(|error| error.to_string())?;
+        let mut tiles = Vec::new();
+        let mut discovered = HashSet::new();
+        collect_tiles(missing, &mut tiles, &mut discovered)?;
+        Ok(Self {
+            discovery,
+            padding: config.atlas_padding,
+            tiles,
+            discovered,
+            missing: HashSet::new(),
+            extras: HashSet::new(),
+        })
+    }
+
+    /// Add the tiles one representative position of `block` needs. Returns
+    /// whether the block carries board text, whose glyphs need the font tile.
+    pub(crate) fn add(
+        &mut self,
+        pack: &ResourcePack,
+        pos: BlockPosition,
+        block: &InputBlock,
+    ) -> Result<bool, String> {
         // Board text composites into a whole board tile. Discovery keeps the
         // plain board instead, and the font tile carries the characters.
         let plain = super::sign_board::strip(block);
-        boards |= plain.is_some();
         let block = plain.as_ref().unwrap_or(block);
-        let mut representative = MeshBuilder::new(pack, &discovery, None, None, None);
+        let mut representative = MeshBuilder::new(pack, &self.discovery, None, None, None);
         representative
             .add_block(pos, block)
             .map_err(|error| error.to_string())?;
 
+        let refs: Vec<String> = representative.texture_refs().iter().cloned().collect();
         let mut needs_local_atlas = false;
-        for path in representative.texture_refs() {
-            if discovered.contains(path) {
+        for path in &refs {
+            if self.discovered.contains(path) {
                 continue;
             }
             // Synthetic `_` keys must use generated textures rather than
@@ -72,8 +128,8 @@ pub(super) fn build<'a>(
             if !path.starts_with('_')
                 && let Some(texture) = pack.get_texture(path)
             {
-                tiles.push((path.clone(), texture.first_frame()));
-                discovered.insert(path.clone());
+                self.tiles.push((path.clone(), texture.first_frame()));
+                self.discovered.insert(path.clone());
                 continue;
             }
             needs_local_atlas = true;
@@ -84,13 +140,88 @@ pub(super) fn build<'a>(
             let (_, _, _, local, _, _) = representative
                 .build(None)
                 .map_err(|error| error.to_string())?;
-            collect_tiles(local, &mut tiles, &mut discovered)?;
+            collect_tiles(local, &mut self.tiles, &mut self.discovered)?;
+        }
+        for path in refs {
+            if !self.discovered.contains(&path) {
+                self.missing.insert(path);
+            }
+        }
+        Ok(plain.is_some())
+    }
+
+    /// Add one resource-pack texture by path.
+    pub(crate) fn add_extra_texture(&mut self, pack: &ResourcePack, path: &str) {
+        if self.discovered.contains(path) {
+            return;
+        }
+        if let Some(texture) = pack.get_texture(path) {
+            self.tiles.push((path.to_owned(), texture.first_frame()));
+            self.discovered.insert(path.to_owned());
+            self.extras.insert(path.to_owned());
         }
     }
-    if boards && let Some(font) = super::sign_board::font_tile(pack) {
-        tiles.push((super::sign_board::FONT_TILE.to_owned(), font));
+
+    /// Keep the atlas within `max_size` by dropping exhaustive filler tiles.
+    /// Model-discovered tiles, the font and the missing sentinel always stay.
+    pub(crate) fn fit(&mut self, max_size: u32) {
+        let padding = u64::from(self.padding) * 2;
+        let area: u64 = self
+            .tiles
+            .iter()
+            .map(|(_, texture)| {
+                (u64::from(texture.width) + padding) * (u64::from(texture.height) + padding)
+            })
+            .sum();
+        if area > u64::from(max_size) * u64::from(max_size) {
+            self.tiles.retain(|(path, _)| !self.extras.contains(path));
+        }
     }
-    pack_tiles(tiles, config.atlas_max_size, config.atlas_padding)
+
+    /// Include the sign font page so signs decoded later can draw text.
+    pub(crate) fn add_font(&mut self, pack: &ResourcePack) {
+        if self.discovered.contains(super::sign_board::FONT_TILE) {
+            return;
+        }
+        if let Some(font) = super::sign_board::font_tile(pack) {
+            self.tiles
+                .push((super::sign_board::FONT_TILE.to_owned(), font));
+            self.discovered
+                .insert(super::sign_board::FONT_TILE.to_owned());
+        }
+    }
+
+    /// Pack the discovered tiles once. Placement is deterministic.
+    pub(crate) fn pack(self, max_size: u32) -> Result<TextureAtlas, String> {
+        let Self {
+            tiles,
+            missing,
+            padding,
+            ..
+        } = self;
+        let mut atlas = pack_tiles(tiles, max_size, padding)?;
+        if let Some(sentinel) = missing_region(&atlas).copied() {
+            for key in missing {
+                if !atlas.regions.contains_key(&key) {
+                    atlas.regions.insert(key, sentinel.clone());
+                }
+            }
+        }
+        // Model references appear both namespaced and stripped; make either
+        // spelling address the same tile.
+        let aliases: Vec<(String, AtlasRegion)> = atlas
+            .regions
+            .iter()
+            .filter_map(|(key, region)| {
+                key.strip_prefix("minecraft:")
+                    .map(|stripped| (stripped.to_owned(), region.clone()))
+            })
+            .collect();
+        for (key, region) in aliases {
+            atlas.regions.entry(key).or_insert(region);
+        }
+        Ok(atlas)
+    }
 }
 
 fn collect_tiles(
@@ -114,7 +245,7 @@ fn collect_tiles(
 /// holds the widest and tallest tiles. The mesher's own builder places a tile
 /// wider than its atlas past the texture edge, which leaves a region outside
 /// `0..1` for clamped sampling to clip.
-fn pack_tiles(
+pub(crate) fn pack_tiles(
     mut tiles: Vec<(String, TextureData)>,
     max_size: u32,
     padding: u32,
@@ -260,6 +391,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_missing_sentinel_is_the_exact_key() {
+        let mut atlas = TextureAtlas {
+            width: 16,
+            height: 16,
+            pixels: Vec::new(),
+            regions: HashMap::new(),
+        };
+        let decoy = AtlasRegion {
+            u_min: 0.0,
+            v_min: 0.0,
+            u_max: 0.5,
+            v_max: 0.5,
+        };
+        atlas.regions.insert("looks_missing".into(), decoy);
+        assert!(
+            missing_region(&atlas).is_none(),
+            "a key containing \"missing\" is not the sentinel"
+        );
+        let sentinel = AtlasRegion {
+            u_min: 0.5,
+            v_min: 0.5,
+            u_max: 1.0,
+            v_max: 1.0,
+        };
+        atlas.regions.insert(MISSING_TILE.into(), sentinel);
+        let found = missing_region(&atlas).copied().expect("exact sentinel");
+        assert_eq!(
+            [found.u_min, found.v_min, found.u_max, found.v_max],
+            [0.5, 0.5, 1.0, 1.0]
+        );
+    }
+
+    #[test]
     fn repacking_preserves_rectangular_pixels_and_regenerates_padding() {
         let pixels: Vec<u8> = (0..24).collect();
         let source = pack_tiles(
@@ -315,7 +479,7 @@ mod tests {
             positions.into_iter().map(|pos| (pos, &block)),
         )
         .unwrap();
-        assert!(atlas.contains("__missing__"));
+        assert!(atlas.contains(MISSING_TILE));
         let key = "_skin/pack/entity/player/wide/steve";
         for pos in positions {
             let region = atlas.get_region(key).unwrap();
