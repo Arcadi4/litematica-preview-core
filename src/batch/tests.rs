@@ -14,13 +14,13 @@ use schematic_mesher::types::BoundingBox;
 
 fn packer(max_quantized_extent: f32) -> BatchPacker {
     BatchPacker::new(
-        Texture {
+        Some(Texture {
             index: 0,
             width: 4,
             height: 4,
             pixels: vec![255; 4 * 4 * 4],
             repeat: false,
-        },
+        }),
         7,
         1,
         max_quantized_extent,
@@ -354,14 +354,14 @@ fn the_atlas_is_published_with_the_first_nonempty_batch() {
     assert!(later.textures.is_empty(), "the atlas never repeats");
 
     let mut packer = self::packer(f32::INFINITY);
-    let taken = packer.take_atlas();
+    let taken = packer.take_atlas().expect("the first-use atlas");
     assert_eq!(taken.index, 0);
     assert_eq!(taken.pixels, vec![255; 4 * 4 * 4]);
     let batch = packer
         .pack(output(layer(24, 8, 20.0), Vec::new(), None))
         .unwrap();
     assert!(batch.textures.iter().all(|texture| texture.index != 0));
-    assert!(packer.take_atlas().pixels.is_empty());
+    assert!(packer.take_atlas().is_none());
 }
 
 #[test]

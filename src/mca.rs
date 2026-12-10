@@ -133,7 +133,10 @@ fn located_chunks(data: &[u8]) -> Vec<LocatedChunk> {
 /// decoding. `MAX_BLOCK_BYTES` mirrors lz4-java's ceiling so corrupt headers
 /// cannot force an oversized allocation for a single block; `budget` bounds the
 /// whole decompressed payload to the caller's quota.
-fn lz4_java_block_stream_decompress(data: &[u8], budget: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn lz4_java_block_stream_decompress(
+    data: &[u8],
+    budget: usize,
+) -> Result<Vec<u8>, String> {
     const MAGIC: &[u8; 8] = b"LZ4Block";
     const HEADER_LEN: usize = 21;
     const METHOD_RAW: u8 = 0x10;

@@ -1,0 +1,359 @@
+//! Chunk conversion from nucleation's Anvil parser into session palette data.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use nucleation::formats::anvil::{ChunkData, RegionReader};
+use nucleation::meshing::player_heads::{self, PlayerProfile};
+use nucleation::{BlockState, Entity};
+use schematic_mesher::{BlockPosition, InputBlock};
+
+use crate::meshing::{self, EntityInstance};
+use crate::sign_text::{self, SignText};
+
+use super::records::SECTOR_BYTES;
+
+/// Reserved session palette index for every air state.
+pub(crate) const AIR_INDEX: u16 = 0;
+/// Cells in one 16-high chunk section.
+pub(crate) const SECTION_CELLS: usize = 4096;
+
+/// Global palette shared by every decoded source chunk in a session.
+pub(crate) struct SessionPalette {
+    pub blocks: Vec<InputBlock>,
+    inputs: HashMap<String, u32>,
+}
+
+impl SessionPalette {
+    pub(crate) fn new() -> Self {
+        let air = meshing::block_state_to_input_block(&BlockState::new("minecraft:air"));
+        let mut inputs = HashMap::new();
+        inputs.insert(meshing::input_signature(&air), u32::from(AIR_INDEX));
+        Self {
+            blocks: vec![air],
+            inputs,
+        }
+    }
+
+    pub(crate) fn index_of(&mut self, block: InputBlock) -> Result<u32, String> {
+        let signature = meshing::input_signature(&block);
+        if let Some(&index) = self.inputs.get(&signature) {
+            return Ok(index);
+        }
+        let index = u32::try_from(self.blocks.len())
+            .map_err(|_| "The region set has too many block states.".to_string())?;
+        self.blocks
+            .try_reserve(1)
+            .map_err(|error| error.to_string())?;
+        self.blocks.push(block);
+        self.inputs.insert(signature, index);
+        Ok(index)
+    }
+}
+
+/// One source chunk converted to absolute section Y indices; cell 0 is air.
+pub(crate) struct DecodedChunk {
+    pub sections: HashMap<i32, Box<[u16; SECTION_CELLS]>>,
+    pub entities: Vec<EntityInstance>,
+    pub block_entities: Vec<BlockPosition>,
+    pub bytes: usize,
+}
+
+pub(crate) struct HeadOverride {
+    pub state: BlockState,
+    pub profile: PlayerProfile,
+}
+
+pub(crate) struct SignOverride {
+    pub state: BlockState,
+    pub text: SignText,
+}
+
+/// Block entities that replace their plain block state with per-instance data.
+pub(crate) struct ChunkOverrides {
+    pub heads: HashMap<(i32, i32, i32), HeadOverride>,
+    pub signs: HashMap<(i32, i32, i32), SignOverride>,
+}
+
+fn is_air(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+pub(crate) fn block_state_at(chunk: &ChunkData, position: (i32, i32, i32)) -> Option<&BlockState> {
+    let (x, y, z) = position;
+    for section in &chunk.sections {
+        let base = i32::from(section.y) * 16;
+        if y < base || y >= base + 16 {
+            continue;
+        }
+        let index = ((y - base) * 256 + z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let palette_index = *section.block_states.get(index)? as usize;
+        return section.palette.get(palette_index);
+    }
+    None
+}
+
+/// Collect the player-head profiles and sign text placed in one chunk.
+pub(crate) fn chunk_overrides(chunk: &ChunkData) -> ChunkOverrides {
+    let mut overrides = ChunkOverrides {
+        heads: HashMap::new(),
+        signs: HashMap::new(),
+    };
+    for entity in &chunk.block_entities {
+        let Some(state) = block_state_at(chunk, entity.position) else {
+            continue;
+        };
+        if player_heads::is_player_head(&state.name) {
+            if let Some(profile) = player_heads::read_profile(entity.nbt.as_ref()) {
+                overrides.heads.insert(
+                    entity.position,
+                    HeadOverride {
+                        state: state.clone(),
+                        profile,
+                    },
+                );
+            }
+        } else if sign_text::is_sign(&state.name)
+            && let Some(text) = sign_text::read(entity.nbt.as_ref())
+        {
+            overrides.signs.insert(
+                entity.position,
+                SignOverride {
+                    state: state.clone(),
+                    text,
+                },
+            );
+        }
+    }
+    overrides
+}
+
+/// Parse one raw region record off the coordinator. The record is a full
+/// Anvil record: a big-endian length prefix, one compression byte, and payload.
+pub(crate) fn parse_record(
+    record: Vec<u8>,
+    region: (i32, i32),
+    chunk: (i32, i32),
+) -> Result<Option<ChunkData>, String> {
+    if record.len() < 5 {
+        return Err(format!(
+            "Chunk ({}, {}) has a truncated record header.",
+            chunk.0, chunk.1
+        ));
+    }
+    let compression = record[4];
+    if compression == 4 {
+        return Err(format!(
+            "Chunk ({}, {}) was not transcoded from LZ4.",
+            chunk.0, chunk.1
+        ));
+    }
+    if !matches!(compression, 1..=3) {
+        return Err(format!(
+            "Chunk ({}, {}) uses unknown compression {compression}.",
+            chunk.0, chunk.1
+        ));
+    }
+    let declared = u32::from_be_bytes([record[0], record[1], record[2], record[3]]) as usize;
+    if declared + 4 != record.len() {
+        return Err(format!(
+            "Chunk ({}, {}) has a record length that does not match its data.",
+            chunk.0, chunk.1
+        ));
+    }
+    let local_x = chunk.0 - region.0 * 32;
+    let local_z = chunk.1 - region.1 * 32;
+    if !(0..32).contains(&local_x) || !(0..32).contains(&local_z) {
+        return Ok(None);
+    }
+    let sectors = record.len().div_ceil(SECTOR_BYTES);
+    let sectors = u8::try_from(sectors).map_err(|_| {
+        format!(
+            "Chunk ({}, {}) exceeds the region record sector limit.",
+            chunk.0, chunk.1
+        )
+    })?;
+    let index = (local_z * 32 + local_x) as usize;
+    let mut image = vec![0u8; 2 * SECTOR_BYTES];
+    let entry = index * 4;
+    image[entry..entry + 3].copy_from_slice(&2u32.to_be_bytes()[1..4]);
+    image[entry + 3] = sectors;
+    image.extend_from_slice(&record);
+    image.resize(2 * SECTOR_BYTES + sectors as usize * SECTOR_BYTES, 0);
+    let mut reader = RegionReader::new(Cursor::new(image), region.0, region.1)
+        .map_err(|error| format!("region image: {error}"))?;
+    let parsed = reader.read_chunk(chunk.0, chunk.1).map_err(|error| {
+        format!(
+            "Chunk ({}, {}) could not be parsed: {error}",
+            chunk.0, chunk.1
+        )
+    })?;
+    Ok(parsed.map(|mut data| {
+        data.x = chunk.0;
+        data.z = chunk.1;
+        data
+    }))
+}
+
+pub(crate) fn decode_chunk(
+    chunk: &ChunkData,
+    palette: &mut SessionPalette,
+) -> Result<DecodedChunk, String> {
+    let overrides = chunk_overrides(chunk);
+    let replaced = override_indices(&overrides, palette)?;
+    let chunk_x = chunk.x * 16;
+    let chunk_z = chunk.z * 16;
+    let mut sections: HashMap<i32, Box<[u16; SECTION_CELLS]>> = HashMap::new();
+
+    for section in &chunk.sections {
+        if section.palette.is_empty() {
+            continue;
+        }
+        let mut remap = Vec::with_capacity(section.palette.len());
+        for state in &section.palette {
+            remap.push(if is_air(&state.name) {
+                AIR_INDEX
+            } else {
+                cell_index(palette.index_of(meshing::block_state_to_input_block(state))?)?
+            });
+        }
+        if remap.iter().all(|&index| index == AIR_INDEX) {
+            continue;
+        }
+        let base_y = i32::from(section.y) * 16;
+        let mut cells = Box::new([0u16; SECTION_CELLS]);
+        let mut occupied = false;
+        for cell in 0..SECTION_CELLS {
+            let palette_index = *section
+                .block_states
+                .get(cell)
+                .ok_or("A chunk section is missing block state data.")?
+                as usize;
+            let index = *remap
+                .get(palette_index)
+                .ok_or("A chunk section has an invalid palette index.")?;
+            if index == AIR_INDEX {
+                continue;
+            }
+            occupied = true;
+            let position = (
+                chunk_x + (cell % 16) as i32,
+                base_y + (cell / 256) as i32,
+                chunk_z + ((cell / 16) % 16) as i32,
+            );
+            cells[cell] = replaced.get(&position).copied().unwrap_or(index);
+        }
+        if occupied {
+            sections.insert(i32::from(section.y), cells);
+        }
+    }
+
+    let mut entities = Vec::with_capacity(chunk.entities.len());
+    for entity in &chunk.entities {
+        entities.push(entity_instance(entity, palette)?);
+    }
+    let block_entities: Vec<BlockPosition> = chunk
+        .block_entities
+        .iter()
+        .map(|entity| BlockPosition::new(entity.position.0, entity.position.1, entity.position.2))
+        .collect();
+    let bytes = sections.len() * SECTION_CELLS * 2
+        + entities.len() * std::mem::size_of::<EntityInstance>()
+        + block_entities.len() * std::mem::size_of::<BlockPosition>()
+        + 64;
+    Ok(DecodedChunk {
+        sections,
+        entities,
+        block_entities,
+        bytes,
+    })
+}
+
+/// Session palette index for a head or sign override at its position.
+fn override_indices(
+    overrides: &ChunkOverrides,
+    palette: &mut SessionPalette,
+) -> Result<HashMap<(i32, i32, i32), u16>, String> {
+    let mut indices = HashMap::new();
+    for (position, head) in &overrides.heads {
+        let mut block = meshing::block_state_to_input_block(&head.state);
+        player_heads::apply_profile(&mut block, &head.profile);
+        indices.insert(*position, cell_index(palette.index_of(block)?)?);
+    }
+    for (position, sign) in &overrides.signs {
+        let mut block = meshing::block_state_to_input_block(&sign.state);
+        sign_text::apply(&mut block, &sign.text);
+        indices.insert(*position, cell_index(palette.index_of(block)?)?);
+    }
+    Ok(indices)
+}
+
+fn cell_index(index: u32) -> Result<u16, String> {
+    u16::try_from(index).map_err(|_| "The region set has too many block states.".to_string())
+}
+
+fn entity_instance(
+    entity: &Entity,
+    palette: &mut SessionPalette,
+) -> Result<EntityInstance, String> {
+    let (x, y, z) = entity.position;
+    let split = |value: f64| {
+        let floor = value.floor();
+        let cell = floor as i32;
+        let remainder = if f64::from(cell) == floor {
+            value - floor
+        } else {
+            0.0
+        };
+        (cell, remainder)
+    };
+    let (cell_x, remainder_x) = split(x);
+    let (cell_y, remainder_y) = split(y);
+    let (cell_z, remainder_z) = split(z);
+    let index = palette.index_of(meshing::entity_to_input_block(entity))?;
+    Ok(EntityInstance {
+        cell: BlockPosition::new(cell_x, cell_y, cell_z),
+        offset: [
+            (remainder_x - 0.5) as f32,
+            remainder_y as f32,
+            (remainder_z - 0.5) as f32,
+        ],
+        index,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regions::records::fixtures::{chunk_nbt, zlib_record};
+
+    #[test]
+    fn a_chunk_decodes_into_absolute_sections() {
+        let record = zlib_record(&chunk_nbt(
+            2,
+            3,
+            &[
+                ([0, 0, 0], "minecraft:stone"),
+                ([15, 0, 15], "minecraft:stone"),
+            ],
+        ));
+        let parsed = parse_record(record, (0, 0), (2, 3))
+            .expect("the record parses")
+            .expect("the chunk is present");
+        let mut palette = SessionPalette::new();
+        assert!(palette.blocks[usize::from(AIR_INDEX)].is_air());
+        let decoded = decode_chunk(&parsed, &mut palette).expect("the chunk converts");
+        assert_eq!(palette.blocks.len(), 2);
+        let cells = decoded
+            .sections
+            .get(&0)
+            .expect("section 0 holds both blocks");
+        assert_eq!(cells[0], 1);
+        assert_eq!(cells[255], 1);
+        assert_eq!(cells.iter().filter(|&&cell| cell != AIR_INDEX).count(), 2);
+        assert_eq!(decoded.bytes, SECTION_CELLS * 2 + 64);
+    }
+}

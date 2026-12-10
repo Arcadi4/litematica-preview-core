@@ -97,7 +97,7 @@ pub(super) fn strip(block: &InputBlock) -> Option<InputBlock> {
 }
 
 /// The font page as an atlas tile, or `None` when the pack has no font.
-pub(super) fn font_tile(pack: &ResourcePack) -> Option<TextureData> {
+pub(crate) fn font_tile(pack: &ResourcePack) -> Option<TextureData> {
     pack.get_texture("font/ascii")
         .map(|texture| texture.first_frame())
 }

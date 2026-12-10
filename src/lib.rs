@@ -13,11 +13,13 @@ mod batch;
 mod decode;
 mod meshing;
 mod parallel;
+mod regions;
 mod sign_text;
 mod stream;
 use batch::BatchPacker;
 pub use batch::{MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
 pub use decode::{DecodeFailure, decode};
+pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionStep};
 pub use stream::MeshStream;
 
 /// Decoded occupied blocks and entities; mesh streams borrow this source.
@@ -187,13 +189,13 @@ pub fn load_chunks(
     let mut chunks =
         meshing::ChunkMeshes::from_source(&source.source, pack, &mesh_config(), &current)?;
     let mut packer = BatchPacker::new(
-        Texture {
+        Some(Texture {
             index: 0,
             width: chunks.atlas_width(),
             height: chunks.atlas_height(),
             pixels: chunks.take_atlas_pixels(),
             repeat: false,
-        },
+        }),
         block_count,
         block_entity_count,
         256.0,

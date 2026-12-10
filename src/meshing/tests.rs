@@ -767,11 +767,13 @@ fn generated_texture_cannot_repack_an_already_shared_atlas() {
         shared_atlas: &atlas,
         palette: &palette,
         atlas_only: &[false],
+        plain: None,
         wet: &[builder::wet(&palette[0])],
         blocks: &[(position, 0)],
         context: &[(position, &palette[0])],
         entities: &[],
         bounds: BoundingBox::new([0.0; 3], [1.0; 3]),
+        alias_missing_refs: false,
     });
     assert!(
         result.is_err(),

@@ -12,9 +12,9 @@ use schematic_mesher::{
 };
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-mod atlas;
-mod builder;
-mod sign_board;
+pub(crate) mod atlas;
+pub(crate) mod builder;
+pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
 
@@ -1062,11 +1062,13 @@ impl<'a> ChunkMeshes<'a> {
             shared_atlas: &self.atlas,
             palette: &self.source.palette,
             atlas_only: &self.atlas_only,
+            plain: None,
             wet: &self.wet,
             blocks: &blocks,
             context: &context,
             entities,
             bounds,
+            alias_missing_refs: false,
         })?;
         mesh.chunk_coord = self.source.chunk_size.map(|_| *coord);
         Ok(mesh)
@@ -1152,7 +1154,7 @@ impl Iterator for ChunkMeshes<'_> {
     }
 }
 
-fn mesher_config(config: &MeshConfig) -> MesherConfig {
+pub(crate) fn mesher_config(config: &MeshConfig) -> MesherConfig {
     // Keep unspecified mesher settings at library defaults, then apply the
     // optional biome after mapping the public configuration.
     let mut result = MesherConfig {
@@ -1214,7 +1216,7 @@ fn sign_texts(region: &nucleation::Region) -> Vec<((i32, i32, i32), BlockState, 
 
 /// A stable identity for an [`InputBlock`], whose property map cannot key a
 /// hash map on its own.
-fn input_signature(block: &InputBlock) -> String {
+pub(crate) fn input_signature(block: &InputBlock) -> String {
     let mut pairs: Vec<_> = block.properties.iter().collect();
     pairs.sort_unstable();
     let mut signature = String::with_capacity(64);
@@ -1228,7 +1230,7 @@ fn input_signature(block: &InputBlock) -> String {
     signature
 }
 
-fn block_state_to_input_block(state: &BlockState) -> InputBlock {
+pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     let mut input = InputBlock::new(state.name.to_string());
     // A bare id denotes its default state. Explicit schematic properties win.
     if let Some(facts) = nucleation::blockpedia::get_block(&state.name) {
@@ -1242,7 +1244,7 @@ fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     input
 }
 
-fn entity_to_input_block(entity: &Entity) -> InputBlock {
+pub(crate) fn entity_to_input_block(entity: &Entity) -> InputBlock {
     let entity_id = entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id);
     let mesher_id = match entity_id {
         "furnace_minecart"
