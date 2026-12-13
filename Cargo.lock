@@ -707,9 +707,9 @@ dependencies = [
 
 [[package]]
 name = "nucleation"
-version = "0.14.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3df00db9cf35b81dfe9269c41c72c2c67fa01008a01603c25512566fad09faea"
+checksum = "24e6e26ac32a49d6390d973d1f5851ecb93faca087d2f3f5486783a7db2533af"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
