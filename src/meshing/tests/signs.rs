@@ -82,7 +82,7 @@ impl Fixture {
             .find(|(key, _)| key == "rotation")
             .map_or(0.0, |(_, value)| value.parse().unwrap());
         let angle = rotation * std::f32::consts::TAU / 16.0;
-        [angle.sin(), 0.0, angle.cos()]
+        [-angle.sin(), 0.0, angle.cos()]
     }
 
     fn double_sided(&self) -> bool {
