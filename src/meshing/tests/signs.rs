@@ -84,10 +84,6 @@ impl Fixture {
         let angle = rotation * std::f32::consts::TAU / 16.0;
         [-angle.sin(), 0.0, angle.cos()]
     }
-
-    fn double_sided(&self) -> bool {
-        self.block.contains("wall") || self.block.contains("hanging")
-    }
 }
 
 /// Glyphs drawn for one sign, as seen in the meshed board geometry.
@@ -418,7 +414,11 @@ fn every_orientation_and_wood_draws_inside_its_sign() {
             );
         }
         assert!(towards, "{} draws no glyphs on its front", fixture.block);
-        assert_eq!(away, fixture.double_sided(), "{} sides", fixture.block);
+        assert!(
+            !away,
+            "{} duplicated its front text onto the back",
+            fixture.block
+        );
     }
 }
 

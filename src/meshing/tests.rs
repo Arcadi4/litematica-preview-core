@@ -1413,9 +1413,7 @@ fn sign_text_draws_glyphs_from_the_shared_font_tile() {
     let bytes = nucleation::formats::litematic::to_litematic(&world).unwrap();
     assert_signs(&decoded_source(&bytes));
 
-    // Standing, hanging, and wall boards must draw their glyphs: two on the
-    // standing board, four on each side of the hanging board, and one on each
-    // side of the wall board.
+    // Only the front faces are written: two, four and one glyph respectively.
     with_meshes(world, &pack, &config, None, |chunks| {
         let mut fills = 0;
         let mut glow = 0;
@@ -1452,10 +1450,10 @@ fn sign_text_draws_glyphs_from_the_shared_font_tile() {
             }
         }
         assert!(chunks_seen > 0, "the font tile reaches the mesh atlas");
-        assert_eq!(fills, 12 * 2, "twelve glyph quads, two triangles each");
+        assert_eq!(fills, 7 * 2, "seven front glyph quads");
         assert_eq!(
             glow,
-            12 * 8 * 2,
+            7 * 8 * 2,
             "glow copies every glyph in eight directions"
         );
     });

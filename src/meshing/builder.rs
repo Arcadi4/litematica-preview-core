@@ -67,7 +67,7 @@ pub(crate) fn wet(block: &InputBlock) -> Wet {
     if !liquid::is_waterlogged(block) {
         return Wet::Dry;
     }
-    let mut dry = block.clone();
+    let mut dry = super::sign_board::strip(block).unwrap_or_else(|| block.clone());
     dry.properties.insert("waterlogged".into(), "false".into());
     Wet::Waterlogged(dry)
 }
@@ -203,7 +203,7 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
                     .as_ref()
                     .unwrap_or(&palette[state as usize]),
             };
-            if plain[state as usize].is_some() {
+            if pass != Pass::Fluids && plain[state as usize].is_some() {
                 boards.push((position, state as usize));
             }
             builder
@@ -286,6 +286,7 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
             super::sign_board::emit(
                 ascii,
                 &palette[state],
+                plain[state].as_ref().unwrap(),
                 position,
                 &mut output.cutout,
                 &mut pages,
