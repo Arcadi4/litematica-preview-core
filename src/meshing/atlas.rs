@@ -185,7 +185,8 @@ impl TileSet {
         if self.discovered.contains(super::sign_board::FONT_TILE) {
             return;
         }
-        if let Some(font) = super::sign_board::font_tile(pack) {
+        if let Some(texture) = pack.get_texture("font/ascii") {
+            let font = texture.first_frame();
             let padding = self.padding * 2;
             if font.width.saturating_add(padding) > self.max_size
                 || font.height.saturating_add(padding) > self.max_size

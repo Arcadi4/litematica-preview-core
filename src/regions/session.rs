@@ -243,7 +243,7 @@ impl<'a> RegionSession<'a> {
             bounds,
             coord,
         };
-        let mesh_result = mesh::mesh_chunk(self.pack, self.atlas.atlas(), &self.config, view);
+        let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
         // Release halo palette borrows before any bookkeeping mutates the session.
         drop(context_blocks);
         for &source in &required {

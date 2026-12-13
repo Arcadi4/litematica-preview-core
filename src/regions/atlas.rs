@@ -14,6 +14,7 @@ use crate::{Texture, meshing};
 pub struct PackAtlas {
     atlas: TextureAtlas,
     pixels: Option<Vec<u8>>,
+    pub(super) font: Option<meshing::sign_board::Metrics>,
 }
 
 impl PackAtlas {
@@ -34,15 +35,14 @@ impl PackAtlas {
         states: &[BlockState],
         max_side: u32,
     ) -> Result<Self, String> {
-        pack_atlas(pack, states, max_side).map(Self::from_atlas)
-    }
-
-    fn from_atlas(mut atlas: TextureAtlas) -> Self {
+        let mut atlas = pack_atlas(pack, states, max_side)?;
+        let font = meshing::sign_board::Metrics::load(pack.pack(), &atlas);
         let pixels = std::mem::take(&mut atlas.pixels);
-        Self {
+        Ok(Self {
+            font,
             atlas,
             pixels: Some(pixels),
-        }
+        })
     }
 
     #[cfg(test)]

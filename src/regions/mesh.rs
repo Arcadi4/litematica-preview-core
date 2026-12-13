@@ -1,14 +1,12 @@
 //! Bridge one region mesh chunk to the mesher's shared-atlas path.
 
 use nucleation::meshing::{MeshConfig, ResourcePackSource};
-use schematic_mesher::atlas::TextureAtlas;
 use schematic_mesher::resolver::ModelResolver;
 use schematic_mesher::{BlockPosition, BoundingBox, InputBlock, MeshOutput};
 
 use crate::meshing::{
     self, EntityInstance,
     builder::{self, MeshParams, Wet},
-    font::FontPlan,
 };
 
 /// Everything one mesh chunk contributes. Positions are absolute world blocks.
@@ -48,22 +46,17 @@ pub(crate) fn is_plain(block: &InputBlock) -> bool {
 /// the palette can reference; a tile outside it fails the build.
 pub(crate) fn mesh_chunk(
     pack: &ResourcePackSource,
-    atlas: &TextureAtlas,
+    atlas: &crate::PackAtlas,
     config: &MeshConfig,
     view: MeshChunkView<'_>,
 ) -> Result<MeshOutput, String> {
     let config = meshing::mesher_config(config);
     let coord = view.coord;
     let bounds = view.bounds;
-    let font = FontPlan::from_blocks(
-        view.blocks
-            .iter()
-            .filter_map(|(_, state)| view.palette.get(*state as usize)),
-    );
     let mut output = builder::mesh(MeshParams {
         pack: pack.pack(),
         config: &config,
-        shared_atlas: atlas,
+        shared_atlas: atlas.atlas(),
         palette: view.palette,
         atlas_only: view.atlas_only,
         wet: view.wet,
@@ -73,7 +66,7 @@ pub(crate) fn mesh_chunk(
         entities: view.entities,
         bounds,
         alias_missing_refs: true,
-        font: font.as_ref(),
+        font: atlas.font.as_ref(),
     })?;
     output.chunk_coord = Some(coord);
     output.bounds = bounds;
@@ -105,7 +98,7 @@ mod tests {
         let bounds = BoundingBox::new([0.0; 3], [16.0; 3]);
         let output = mesh_chunk(
             &pack,
-            atlas.atlas(),
+            &atlas,
             &crate::mesh_config(),
             MeshChunkView {
                 palette: &palette,
