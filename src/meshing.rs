@@ -1246,6 +1246,22 @@ pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     for (key, value) in &state.properties {
         input.properties.insert(key.to_string(), value.to_string());
     }
+    // Java sign rotation 4 faces west. schematic-mesher 0.2.2 turns it east.
+    // Convert the board and its lettering together, never wall facings.
+    if sign_text::is_sign(&state.name) {
+        if let Some(rotation) = input.properties.get_mut("rotation")
+            && let Ok(step @ 1..=15) = rotation.parse::<u8>()
+            && step != 8
+        {
+            *rotation = (16 - step).to_string();
+        }
+        if state.name.ends_with("_wall_sign") || state.name.ends_with("_wall_hanging_sign") {
+            input
+                .properties
+                .entry("facing".into())
+                .or_insert_with(|| "north".into());
+        }
+    }
     input
 }
 

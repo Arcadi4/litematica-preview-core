@@ -39,7 +39,7 @@ pub(crate) fn atlas_only_and_wet(
 
 /// Whether the palette state carries board text that the mesher strips.
 pub(crate) fn is_plain(block: &InputBlock) -> bool {
-    block.properties.contains_key("text1")
+    crate::meshing::sign_board::has_text(block)
 }
 
 /// Mesh one region chunk against the shared atlas. The atlas covers every tile

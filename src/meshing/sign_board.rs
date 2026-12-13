@@ -14,7 +14,9 @@
 //! with the dye over an outline of that shade or [`BLACK_OUTLINE`].
 
 use schematic_mesher::atlas::{AtlasRegion, TextureAtlas};
-use schematic_mesher::mesher::entity::{BlockEntityType, SignWood, generate_entity_geometry};
+use schematic_mesher::mesher::entity::{
+    BlockEntityType, detect_block_entity, generate_entity_geometry,
+};
 use schematic_mesher::resource_pack::ResourcePack;
 use schematic_mesher::{BlockPosition, InputBlock, MeshLayer};
 use std::collections::{BTreeMap, HashMap};
@@ -24,8 +26,16 @@ use super::font;
 /// Shared atlas key of the font page that glyph quads sample.
 pub(super) const FONT_TILE: &str = "_font/ascii";
 
-/// Block properties that make the mesher composite a board image.
-const BOARD_PROPERTIES: [&str; 6] = ["text1", "text2", "text3", "text4", "color", "glowing"];
+// Front and back each retain four line slots, dye and glowing state.
+const FRONT: [&str; 6] = ["text1", "text2", "text3", "text4", "color", "glowing"];
+const BACK: [&str; 6] = [
+    "back_text1",
+    "back_text2",
+    "back_text3",
+    "back_text4",
+    "back_color",
+    "back_glowing",
+];
 
 /// Line slots on a board. A written line keeps its slot, so a blank slot leaves
 /// the gap vanilla leaves.
@@ -86,15 +96,23 @@ struct Line {
     color: [f32; 3],
 }
 
+pub(crate) fn has_text(block: &InputBlock) -> bool {
+    block.properties.contains_key(FRONT[0]) || block.properties.contains_key(BACK[0])
+}
+
 /// The block without its board text, so the mesher keeps the plain board tile.
 pub(super) fn strip(block: &InputBlock) -> Option<InputBlock> {
-    if !block.properties.contains_key("text1") {
+    if !has_text(block) {
         return None;
     }
-    let mut plain = block.clone();
-    for property in BOARD_PROPERTIES {
-        plain.properties.remove(property);
-    }
+    let mut plain = InputBlock::new(block.name.clone());
+    plain.properties.extend(
+        block
+            .properties
+            .iter()
+            .filter(|(key, _)| !FRONT.contains(&key.as_str()) && !BACK.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     Some(plain)
 }
 
@@ -102,105 +120,55 @@ pub(super) fn strip(block: &InputBlock) -> Option<InputBlock> {
 pub(super) fn emit(
     ascii: Option<(&Metrics, &AtlasRegion)>,
     block: &InputBlock,
+    plain: &InputBlock,
     position: BlockPosition,
     cutout: &mut MeshLayer,
     pages: &mut BTreeMap<u8, MeshLayer>,
 ) {
-    let Some(lines) = lines(block) else {
+    let Some(entity @ (BlockEntityType::Sign { .. } | BlockEntityType::HangingSign { .. })) =
+        detect_block_entity(plain)
+    else {
         return;
     };
-    let Some(entity) = entity_type(block) else {
-        return;
-    };
-    let plain = strip(block).unwrap_or_else(|| block.clone());
-    let (vertices, _, _) = generate_entity_geometry(&plain, &entity);
+    let (vertices, _, _) = generate_entity_geometry(plain, &entity);
     let origin = [
         position.x as f32 - 0.5,
         position.y as f32 - 0.5,
         position.z as f32 - 0.5,
     ];
-    let mut glyphs = Glyphs {
-        ascii,
-        lines: &lines,
-        glow: block
-            .properties
-            .get("glowing")
-            .is_some_and(|value| value == "true"),
-        hanging: matches!(entity, BlockEntityType::HangingSign { .. }),
-        cutout,
-        pages,
-    };
-    for frame in frames(&vertices, block) {
-        glyphs.write(&frame, origin);
-    }
-}
-
-/// The entity the mesher draws for a sign block name.
-fn entity_type(block: &InputBlock) -> Option<BlockEntityType> {
-    let id = block.block_id();
-    let stem = id.strip_suffix("_sign")?;
-    let hanging = stem.ends_with("hanging");
-    let is_wall = id.contains("wall_");
-    let stem = stem
-        .trim_end_matches("_hanging")
-        .trim_end_matches("_wall")
-        .trim_end_matches("_hanging");
-    let wood = sign_wood(stem)?;
-    Some(if hanging {
-        BlockEntityType::HangingSign { wood, is_wall }
-    } else {
-        BlockEntityType::Sign { wood, is_wall }
-    })
-}
-
-fn sign_wood(stem: &str) -> Option<SignWood> {
-    Some(match stem {
-        "oak" => SignWood::Oak,
-        "spruce" => SignWood::Spruce,
-        "birch" => SignWood::Birch,
-        "jungle" => SignWood::Jungle,
-        "acacia" => SignWood::Acacia,
-        "dark_oak" => SignWood::DarkOak,
-        "crimson" => SignWood::Crimson,
-        "warped" => SignWood::Warped,
-        "mangrove" => SignWood::Mangrove,
-        "cherry" => SignWood::Cherry,
-        "bamboo" => SignWood::Bamboo,
-        _ => return None,
-    })
-}
-
-/// Board lines in their slot order, or `None` when the board is blank. A blank
-/// slot stays blank: vanilla keeps every written line in the slot it was typed
-/// into instead of stacking the written lines together.
-fn lines(block: &InputBlock) -> Option<Vec<Option<Line>>> {
-    let dye = block
-        .properties
-        .get("color")
-        .and_then(|name| color(name))
-        .map(rgb)
-        .unwrap_or([0.0, 0.0, 0.0]);
-    let slots: Vec<Option<Line>> = (1..=LINES)
-        .map(|index| {
-            block
+    for frame in frames(&vertices, plain) {
+        let keys = if frame.front { &FRONT } else { &BACK };
+        if !block.properties.contains_key(keys[0]) {
+            continue;
+        }
+        let mut glyphs = Glyphs {
+            ascii,
+            glow: block
                 .properties
-                .get(&format!("text{index}"))
-                .and_then(|raw| line(raw, dye))
-        })
-        .collect();
-    slots.iter().any(Option::is_some).then_some(slots)
+                .get(keys[5])
+                .is_some_and(|value| value == "true"),
+            hanging: matches!(entity, BlockEntityType::HangingSign { .. }),
+            cutout,
+            pages,
+        };
+        glyphs.write(&frame, origin, block, keys);
+    }
 }
 
 /// One board line: the visible text and its color.
 fn line(raw: &str, dye: [f32; 3]) -> Option<Line> {
     let (mut text, declared) = match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(value) => {
+        Ok(
+            value @ (serde_json::Value::String(_)
+            | serde_json::Value::Object(_)
+            | serde_json::Value::Array(_)),
+        ) => {
             let mut text = String::new();
             let mut color = None;
             component(&value, &mut text, &mut color);
             (text, color)
         }
-        Err(_) => (raw.to_owned(), None),
+        _ => (raw.to_owned(), None),
     };
     let mut code = None;
     text = codes(&text, &mut code);
@@ -315,6 +283,7 @@ fn rgb(color: [u8; 3]) -> [f32; 3] {
 /// One board face: its lower-left texture corner, its width and height vectors,
 /// and its normal.
 struct Frame {
+    front: bool,
     origin: [f32; 3],
     right: [f32; 3],
     down: [f32; 3],
@@ -323,9 +292,7 @@ struct Frame {
 
 /// Board faces of the mesher's sign geometry, oriented the way the sign faces.
 fn frames(vertices: &[schematic_mesher::Vertex], block: &InputBlock) -> Vec<Frame> {
-    let Some(facing) = facing(&block.properties) else {
-        return Vec::new();
-    };
+    let facing = facing(&block.properties);
     let area = |face: &[schematic_mesher::Vertex; 4]| {
         let (u_min, u_max, v_min, v_max) = uv_bounds(face);
         length(cross(
@@ -338,10 +305,6 @@ fn frames(vertices: &[schematic_mesher::Vertex], block: &InputBlock) -> Vec<Fram
     if widest <= 0.0 {
         return Vec::new();
     }
-    // The composited board texture carries the text on both faces of a wall or
-    // hanging sign, and on the front face only of a standing sign.
-    let id = block.block_id();
-    let both_sides = id.contains("wall") || id.contains("hanging");
     let mut frames = Vec::new();
     for quad in quads {
         if area(quad) < widest * 0.99 {
@@ -349,12 +312,13 @@ fn frames(vertices: &[schematic_mesher::Vertex], block: &InputBlock) -> Vec<Fram
         }
         let normal = quad[0].normal;
         let towards = dot(normal, facing);
-        if towards <= 0.9 && !(both_sides && towards < -0.9) {
+        if towards.abs() < 0.9 {
             continue;
         }
         let (u_min, u_max, v_min, v_max) = uv_bounds(quad);
         let origin = corner(quad, u_min, v_min);
         frames.push(Frame {
+            front: towards > 0.0,
             origin,
             right: sub(corner(quad, u_max, v_min), origin),
             down: sub(corner(quad, u_min, v_max), origin),
@@ -387,30 +351,28 @@ fn corner(face: &[schematic_mesher::Vertex], u: f32, v: f32) -> [f32; 3] {
         .unwrap_or([0.0; 3])
 }
 
-/// The direction the board text reads from. The mesher draws a sign without a
-/// facing property as a south-facing sign, so the text follows the same rule.
-fn facing(properties: &HashMap<String, String>) -> Option<[f32; 3]> {
+/// Follow the mesher's wall facing or converted standing rotation.
+fn facing(properties: &HashMap<String, String>) -> [f32; 3] {
     if let Some(facing) = properties.get("facing") {
-        return Some(match facing.as_str() {
+        return match facing.as_str() {
             "north" => [0.0, 0.0, -1.0],
             "south" => [0.0, 0.0, 1.0],
             "east" => [1.0, 0.0, 0.0],
             "west" => [-1.0, 0.0, 0.0],
-            _ => [0.0, 0.0, 1.0],
-        });
+            _ => [0.0, 0.0, -1.0],
+        };
     }
     let rotation: u32 = properties
         .get("rotation")
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let angle = rotation as f32 * std::f32::consts::TAU / 16.0;
-    Some([angle.sin(), 0.0, angle.cos()])
+    [angle.sin(), 0.0, angle.cos()]
 }
 
 /// Glyph layout for one board.
 struct Glyphs<'a> {
     ascii: Option<(&'a Metrics, &'a AtlasRegion)>,
-    lines: &'a [Option<Line>],
     glow: bool,
     hanging: bool,
     cutout: &'a mut MeshLayer,
@@ -418,7 +380,13 @@ struct Glyphs<'a> {
 }
 
 impl Glyphs<'_> {
-    fn write(&mut self, frame: &Frame, block: [f32; 3]) {
+    fn write(&mut self, frame: &Frame, block: [f32; 3], input: &InputBlock, keys: &[&str; 6]) {
+        let dye = input
+            .properties
+            .get(keys[4])
+            .and_then(|name| color(name))
+            .map(rgb)
+            .unwrap_or([0.0; 3]);
         // Vanilla lays a board out in its own font pixels: the plate is sized
         // by the model's text scale, and the four slots centre on it.
         let (line_height, line_width) = if self.hanging {
@@ -445,8 +413,8 @@ impl Glyphs<'_> {
             }
             font::glyph(character).map_or(BLANK_ADVANCE, |glyph| f32::from(glyph.width) / 2.0 + 1.0)
         };
-        for (index, line) in self.lines.iter().enumerate() {
-            let Some(line) = line else {
+        for (index, &key) in keys[..LINES].iter().enumerate() {
+            let Some(line) = input.properties.get(key).and_then(|raw| line(raw, dye)) else {
                 continue;
             };
             let ink = if glow { line.color } else { shade(line.color) };
@@ -607,7 +575,7 @@ struct Quad {
 /// The leading part of `text` that vanilla keeps on one board line: words stay
 /// whole while they fit `max`, and a word too wide for the board is cut by that
 /// width. Vanilla wraps the line and draws only its first row.
-fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> String {
+fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> &str {
     let mut end = 0;
     let mut width = 0.0;
     for (index, character) in text.char_indices() {
@@ -622,10 +590,11 @@ fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> String {
     if end < text.len()
         && !text[end..].starts_with(' ')
         && let Some(space) = kept.rfind(' ')
+        && !kept[..space].trim_start_matches(' ').is_empty()
     {
         kept = &kept[..space];
     }
-    kept.trim_end_matches(' ').to_owned()
+    kept.trim_end_matches(' ')
 }
 
 /// Vanilla's ink for a dye at its plain brightness.

@@ -59,10 +59,11 @@ There is no Node.js tooling; every task is a cargo command.
 - `src/meshing/atlas.rs` packs the shared atlas. schematic-mesher 0.2.1 places a
   tile wider than its atlas past the texture edge, so a tile read from a local
   atlas is clamped and loses that edge.
-- Sign board text lives in the block entity. The conversion forwards it as the
-  sign input's `text1`..`text4`, `color`, and `glowing` properties, with the dye
-  name mapped to its formatting color. `meshing/sign_board.rs` holds those
-  properties back from the mesher, so the mesher draws the plain board. The
+- Sign boards keep independent front and back lines, dye and glow. Legacy
+  `Text1`..`Text4` are front-only. Use the mesher's sign detection for standing,
+  wall and hanging boards, including new woods. Convert Java rotation 4 (west)
+  to the mesher's 12 for standing and ceiling signs, never wall facings.
+  `meshing/sign_board.rs` strips both faces before meshing the plain board. The
   module draws ASCII from the pack's font tile when it fits. Other BMP glyphs
   and fallback ASCII use GNU Unifont. Each high byte selects one immutable
   clamped cutout page under `_font/unifont/`, expanded to RGBA on first use.

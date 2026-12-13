@@ -19,6 +19,15 @@ const BUFFER_SIZE: usize = 64 * 1024;
 /// Checkpoint packed input every 4 MiB. The 64 KiB reader buffer avoids an IPC
 /// acknowledgement for every fill.
 const CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
+/// A sign board holds four lines; rows past this are not read into the board.
+const SIGN_LINES: usize = 4;
+/// NBT retained for one block entity's sign boards. Larger component trees are
+/// still scanned in file order but dropped, so a hostile board cannot inflate
+/// the preview.
+const SIGN_RETAIN_BYTES: usize = 16 * 1024;
+/// Deepest NBT level at which a sign text component is retained. Real
+/// components nest a few levels; deeper fields are skipped without recursion.
+const SIGN_COMPONENT_DEPTH: usize = 32;
 
 type Position = (i32, i32, i32);
 type Tiles = Result<HashSet<Position>, String>;
@@ -192,6 +201,9 @@ enum Keep {
     SignBoard,
     SignMessages,
     SignMessage,
+    SignComponent,
+    SignComponentText,
+    SignComponentColor,
     String,
     Int,
     SmallInt,
@@ -236,14 +248,26 @@ impl Keep {
                 "profile" | "SkullOwner" => Self::TileProfile,
                 "front_text" | "back_text" => Self::SignBoard,
                 "Text1" | "Text2" | "Text3" | "Text4" => Self::SignMessage,
-                "Color" => Self::String,
+                "Color" => Self::SignComponentColor,
                 "GlowingText" => Self::Byte,
                 _ => Self::None,
             },
             Self::SignBoard => match name {
                 "messages" => Self::SignMessages,
-                "color" => Self::String,
+                "color" => Self::SignComponentColor,
                 "has_glowing_text" => Self::Byte,
+                _ => Self::None,
+            },
+            // A modern message row is an NBT text component: a compound with
+            // `text`, `extra`, and `color`, a nested list of components, or a
+            // literal string. NBT spells a literal component as a string under
+            // the empty key, and a mixed component list under the empty key of
+            // a compound.
+            Self::SignMessage | Self::SignComponent => match name {
+                "text" => Self::SignComponentText,
+                "" => Self::SignComponent,
+                "extra" | "with" => Self::SignComponent,
+                "color" => Self::SignComponentColor,
                 _ => Self::None,
             },
             Self::TileProfile => match name {
@@ -267,12 +291,38 @@ impl Keep {
             _ => Self::None,
         }
     }
+
+    /// Whether this selection belongs to a sign board and therefore spends the
+    /// block entity's bounded sign budget.
+    fn retains_sign(self) -> bool {
+        matches!(
+            self,
+            Self::SignBoard
+                | Self::SignMessages
+                | Self::SignMessage
+                | Self::SignComponent
+                | Self::SignComponentText
+                | Self::SignComponentColor
+        )
+    }
+
+    /// A numeric tag in a text component renders as its decimal text.
+    fn is_sign_number(self) -> bool {
+        matches!(
+            self,
+            Self::SignMessage | Self::SignComponent | Self::SignComponentText
+        )
+    }
 }
 
 struct Scan<'a, F> {
     input: Input<'a, F>,
     nodes: usize,
     recognized: bool,
+    // Remaining NBT bytes retained for the current block entity's sign boards.
+    sign_budget: usize,
+    // A sign component outgrew the budget, so its whole row reads as blank.
+    sign_overflow: bool,
     // At most one NBT string (u16 length) plus a tiny synthetic root header.
     string: Vec<u8>,
 }
@@ -299,6 +349,31 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         if length > self.input.limits.max_nbt_string_bytes {
             return Err("NBT string limit exceeded".into());
         }
+        self.read_string(length, retain)
+    }
+
+    /// One sign string. A whole board row longer than the board can show keeps
+    /// its slot but is blank. A nested component that outgrows the block
+    /// entity's budget marks its row blank, so a truncated component cannot
+    /// still render as visible text.
+    fn sign_string(&mut self, row: bool) -> Result<Option<String>, String> {
+        let length = u16::from_be_bytes(self.input.number()?) as usize;
+        if length > self.input.limits.max_nbt_string_bytes {
+            return Err("NBT string limit exceeded".into());
+        }
+        if row && length > sign_text::MAX_LINE_BYTES {
+            self.input.skip(length)?;
+            return Ok(Some(String::new()));
+        }
+        if !self.spend_sign(length) {
+            self.input.skip(length)?;
+            self.sign_overflow |= !row;
+            return Ok(Some(String::new()));
+        }
+        self.read_string(length, true)
+    }
+
+    fn read_string(&mut self, length: usize, retain: bool) -> Result<Option<String>, String> {
         let needed = length + 4;
         self.string.clear();
         self.string
@@ -324,6 +399,16 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             quartz_nbt::io::read_nbt(&mut Cursor::new(&self.string), Flavor::Uncompressed)
                 .map_err(|error| error.to_string())?;
         Ok(retain.then_some(text))
+    }
+
+    fn spend_sign(&mut self, bytes: usize) -> bool {
+        match self.sign_budget.checked_sub(bytes) {
+            Some(remaining) => {
+                self.sign_budget = remaining;
+                true
+            }
+            None => false,
+        }
     }
 
     fn next_field(&mut self, count: &mut usize) -> Result<Option<(u8, String)>, String> {
@@ -356,26 +441,42 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         match tag {
             1 => {
                 let value = self.input.byte()? as i8;
-                Ok(matches!(keep, Keep::SmallInt | Keep::Byte).then_some(NbtTag::Byte(value)))
+                Ok(
+                    (matches!(keep, Keep::SmallInt | Keep::Byte) || keep.is_sign_number())
+                        .then_some(NbtTag::Byte(value)),
+                )
             }
             2 => {
                 let value = i16::from_be_bytes(self.input.number()?);
-                Ok(matches!(keep, Keep::SmallInt).then_some(NbtTag::Short(value)))
+                Ok((matches!(keep, Keep::SmallInt) || keep.is_sign_number())
+                    .then_some(NbtTag::Short(value)))
             }
             3 => {
                 let value = i32::from_be_bytes(self.input.number()?);
-                Ok(matches!(keep, Keep::Int | Keep::SmallInt).then_some(NbtTag::Int(value)))
+                Ok(
+                    (matches!(keep, Keep::Int | Keep::SmallInt) || keep.is_sign_number())
+                        .then_some(NbtTag::Int(value)),
+                )
             }
-            4 | 6 => {
-                self.input.skip(8)?;
-                Ok(None)
+            4 => {
+                let value = i64::from_be_bytes(self.input.number()?);
+                Ok(keep.is_sign_number().then_some(NbtTag::Long(value)))
             }
             5 => {
-                self.input.skip(4)?;
-                Ok(None)
+                let value = f32::from_be_bytes(self.input.number()?);
+                Ok(keep.is_sign_number().then_some(NbtTag::Float(value)))
+            }
+            6 => {
+                let value = f64::from_be_bytes(self.input.number()?);
+                Ok(keep.is_sign_number().then_some(NbtTag::Double(value)))
             }
             7 | 11 | 12 => {
                 let count = self.count()?;
+                // Text components are never arrays, so a row holding one cannot
+                // render the same visible text as the dense reader.
+                if keep.retains_sign() {
+                    self.sign_overflow = true;
+                }
                 let width = match tag {
                     7 => 1,
                     11 => 4,
@@ -412,24 +513,19 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                 }
             }
             8 => {
-                let text = self.string(matches!(
-                    keep,
-                    Keep::String
-                        | Keep::TileProfile
-                        | Keep::ProfileUuid
-                        | Keep::ProfileProperty
-                        | Keep::ProfileTexture
-                        | Keep::SignMessage
-                ))?;
-                Ok(match (keep, text) {
-                    // An oversized board line keeps its slot, so the lines below
-                    // it stay where the board shows them.
-                    (Keep::SignMessage, Some(text)) if text.len() > sign_text::MAX_LINE_BYTES => {
-                        Some(NbtTag::String(String::new()))
-                    }
-                    (_, Some(text)) => Some(NbtTag::String(text)),
-                    (_, None) => None,
-                })
+                let text = if keep.retains_sign() {
+                    self.sign_string(matches!(keep, Keep::SignMessage))?
+                } else {
+                    self.string(matches!(
+                        keep,
+                        Keep::String
+                            | Keep::TileProfile
+                            | Keep::ProfileUuid
+                            | Keep::ProfileProperty
+                            | Keep::ProfileTexture
+                    ))?
+                };
+                Ok(text.map(NbtTag::String))
             }
             9 => {
                 let (child, count) = self.list()?;
@@ -444,10 +540,45 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                     Keep::ProfileProperties => Keep::ProfileProperty,
                     Keep::ProfileTextureList => Keep::ProfileTexture,
                     Keep::SignMessages => Keep::SignMessage,
+                    Keep::SignMessage | Keep::SignComponent => Keep::SignComponent,
                     _ => Keep::None,
+                };
+                // A board has four rows; rows past them are scanned and dropped.
+                let limit = if matches!(keep, Keep::SignMessages) {
+                    count.min(SIGN_LINES)
+                } else {
+                    count
+                };
+                // Deeper component lists are scanned but not retained.
+                let sign = keep.retains_sign() && depth <= SIGN_COMPONENT_DEPTH;
+                let row = matches!(keep, Keep::SignMessages);
+                if keep.retains_sign() && !sign {
+                    self.sign_overflow = true;
+                }
+                let element = if keep.retains_sign() && !sign {
+                    Keep::None
+                } else {
+                    element
                 };
                 let mut values = Vec::new();
                 for index in 0..count {
+                    if index >= limit {
+                        self.payload(child, depth + 1, Keep::None)?;
+                        continue;
+                    }
+                    if sign && !self.spend_sign(1) {
+                        self.payload(child, depth + 1, Keep::None)?;
+                        if row {
+                            values.try_reserve(1).map_err(|error| error.to_string())?;
+                            values.push(NbtTag::String(String::new()));
+                        } else {
+                            self.sign_overflow = true;
+                        }
+                        continue;
+                    }
+                    if row {
+                        self.sign_overflow = false;
+                    }
                     let value = if index < take && matches!(child, 5 | 6) {
                         self.node(depth + 1)?;
                         Some(if child == 5 {
@@ -462,16 +593,26 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                             if index < take { Keep::Item } else { element },
                         )?
                     };
-                    if let Some(value) = value {
-                        values.try_reserve(1).map_err(|error| error.to_string())?;
-                        values.push(value);
-                    }
+                    // A row or component that cannot be retained keeps a blank
+                    // string in its slot instead of shifting later content.
+                    let value = match value {
+                        Some(value) => value,
+                        None if sign => NbtTag::String(String::new()),
+                        None => continue,
+                    };
+                    let value = if row && self.sign_overflow {
+                        NbtTag::String(String::new())
+                    } else {
+                        value
+                    };
+                    values.try_reserve(1).map_err(|error| error.to_string())?;
+                    values.push(value);
                 }
                 Ok((take != 0 || !matches!(element, Keep::None))
                     .then(|| NbtTag::List(NbtList::from(values))))
             }
             10 => {
-                let retain = matches!(
+                let retained = matches!(
                     keep,
                     Keep::Triple
                         | Keep::State
@@ -485,7 +626,15 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                         | Keep::ProfileProperty
                         | Keep::ProfileTexture
                         | Keep::SignBoard
+                        | Keep::SignMessage
+                        | Keep::SignComponent
                 );
+                let retain = retained
+                    && (!keep.retains_sign()
+                        || (depth <= SIGN_COMPONENT_DEPTH && self.spend_sign(1)));
+                if keep.retains_sign() && !retain {
+                    self.sign_overflow = true;
+                }
                 let mut compound = NbtCompound::new();
                 let mut count = 0;
                 while let Some((child, name)) = self.next_field(&mut count)? {
@@ -558,6 +707,10 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             fields.entities.clear();
         }
         for _ in 0..count {
+            if tiles {
+                self.sign_budget = SIGN_RETAIN_BYTES;
+                self.sign_overflow = false;
+            }
             let value = self.payload(
                 child,
                 depth + 1,
@@ -747,6 +900,8 @@ pub(super) fn read(
         input: Input::new(data, limits, current),
         nodes: 0,
         recognized: false,
+        sign_budget: 0,
+        sign_overflow: false,
         string: Vec::new(),
     };
     let regions = match scan.root() {

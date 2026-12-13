@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-/// A sign with one board's text, placed on its own grid cell.
+/// A sign placed on its own grid cell.
 #[derive(Clone)]
 struct Fixture {
     position: (i32, i32, i32),
@@ -16,6 +16,7 @@ struct Fixture {
     messages: [String; 4],
     dye: String,
     glowing: bool,
+    back: Option<NbtMapValue>,
 }
 
 impl Fixture {
@@ -27,6 +28,7 @@ impl Fixture {
             messages: std::array::from_fn(|_| String::new()),
             dye: "black".to_owned(),
             glowing: false,
+            back: None,
         }
     }
 
@@ -57,13 +59,19 @@ impl Fixture {
         }
         world.set_block(self.position.0, self.position.1, self.position.2, &state);
         let lines = std::array::from_fn(|index| self.messages[index].as_str());
+        let mut entity = sign_entity(self.position, lines, &self.dye, self.glowing);
+        if let Some(back) = &self.back {
+            let mut nbt = entity.nbt.as_ref().clone();
+            nbt.insert("back_text".into(), back.clone());
+            entity.set_nbt(nbt);
+        }
         world.set_block_entity(
             nucleation::block_position::BlockPosition::new(
                 self.position.0,
                 self.position.1,
                 self.position.2,
             ),
-            sign_entity(self.position, lines, &self.dye, self.glowing),
+            entity,
         );
     }
 
@@ -82,11 +90,7 @@ impl Fixture {
             .find(|(key, _)| key == "rotation")
             .map_or(0.0, |(_, value)| value.parse().unwrap());
         let angle = rotation * std::f32::consts::TAU / 16.0;
-        [angle.sin(), 0.0, angle.cos()]
-    }
-
-    fn double_sided(&self) -> bool {
-        self.block.contains("wall") || self.block.contains("hanging")
+        [-angle.sin(), 0.0, angle.cos()]
     }
 }
 
@@ -207,6 +211,22 @@ fn collect_boards(fixtures: &[Fixture], meshes: super::super::ChunkMeshes<'_>) -
                         "glyph vertex is not finite"
                     );
                 }
+                let normal = layer.normals[triangle[0] as usize];
+                for edge in triangle.windows(2) {
+                    let (a, b) = (edge[0] as usize, edge[1] as usize);
+                    let du = layer.uvs[b][0] - layer.uvs[a][0];
+                    if du != 0.0 {
+                        let dx = layer.positions[b][0] - layer.positions[a][0];
+                        let dz = layer.positions[b][2] - layer.positions[a][2];
+                        // At million-block coordinates adjacent f32 corners
+                        // can coincide, but the reading direction cannot flip.
+                        assert!(
+                            du * (dx * normal[2] - dz * normal[0]) >= 0.0,
+                            "mirrored glyph on {} facing {normal:?}",
+                            fixtures[sign].block
+                        );
+                    }
+                }
                 // The cell's top row must stay above its bottom row on every
                 // face, so a board seen from behind is not upside down.
                 let by_v = |left: &(f32, f32), right: &(f32, f32)| left.0.total_cmp(&right.0);
@@ -306,9 +326,9 @@ fn formatting(dye: &str) -> &str {
     }
 }
 
-const WOODS: [&str; 11] = [
+const WOODS: [&str; 13] = [
     "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "crimson", "warped", "mangrove",
-    "cherry", "bamboo",
+    "cherry", "bamboo", "pale_oak", "poplar",
 ];
 
 /// Assign grid positions to a list of cases so every sign owns a distinct cell.
@@ -325,51 +345,30 @@ fn placed(mut cases: Vec<(Fixture, &str)>, per_row: usize) -> Vec<Fixture> {
 
 #[test]
 fn every_orientation_and_wood_draws_inside_its_sign() {
-    let mut cases: Vec<(Fixture, &str)> = Vec::new();
-    for rotation in 0..16 {
-        let rotation = rotation.to_string();
-        cases.push((
-            Fixture::new((0, 3, 0), "minecraft:oak_sign")
-                .property("rotation", &rotation)
-                .line(0, "{\"text\":\"hi\"}")
-                .line(1, "{\"text\":\"there\"}"),
-            "standing",
-        ));
-    }
-    for facing in ["north", "south", "east", "west"] {
-        cases.push((
-            Fixture::new((0, 3, 0), "minecraft:oak_wall_sign")
-                .property("facing", facing)
-                .line(0, "{\"text\":\"hi\"}")
-                .line(1, "{\"text\":\"there\"}"),
-            "wall",
-        ));
-        cases.push((
-            Fixture::new((0, 3, 0), "minecraft:oak_wall_hanging_sign")
-                .property("facing", facing)
-                .line(0, "{\"text\":\"hi\"}")
-                .line(1, "{\"text\":\"there\"}"),
-            "wall hanging",
-        ));
-    }
-    for rotation in [0, 4, 8, 12] {
-        let rotation = rotation.to_string();
-        cases.push((
-            Fixture::new((0, 3, 0), "minecraft:oak_hanging_sign")
-                .property("rotation", &rotation)
-                .line(0, "{\"text\":\"hi\"}")
-                .line(1, "{\"text\":\"there\"}"),
-            "hanging",
-        ));
-    }
+    let mut cases = Vec::new();
     for wood in WOODS {
-        cases.push((
-            Fixture::new((0, 3, 0), &format!("minecraft:{wood}_sign"))
-                .property("rotation", "3")
-                .line(0, "{\"text\":\"hi\"}")
-                .line(1, "{\"text\":\"there\"}"),
-            "wood",
-        ));
+        let board = |kind: &str| {
+            Fixture::new((0, 3, 0), &format!("minecraft:{wood}_{kind}"))
+                .line(0, "hi")
+                .line(1, "there")
+        };
+        for rotation in 0..16 {
+            let step = rotation.to_string();
+            cases.push((board("sign").property("rotation", &step), "standing"));
+            for attached in ["true", "false"] {
+                cases.push((
+                    board("hanging_sign")
+                        .property("rotation", &step)
+                        .property("attached", attached),
+                    "hanging",
+                ));
+            }
+        }
+        for facing in ["north", "south", "east", "west"] {
+            for kind in ["wall_sign", "wall_hanging_sign"] {
+                cases.push((board(kind).property("facing", facing), kind));
+            }
+        }
     }
     let fixtures = placed(cases, 8);
     let pack = test_pack();
@@ -418,7 +417,115 @@ fn every_orientation_and_wood_draws_inside_its_sign() {
             );
         }
         assert!(towards, "{} draws no glyphs on its front", fixture.block);
-        assert_eq!(away, fixture.double_sided(), "{} sides", fixture.block);
+        assert!(
+            !away,
+            "{} duplicated its front text onto the back",
+            fixture.block
+        );
+    }
+}
+
+#[test]
+fn decoded_sign_faces_keep_separate_messages_dyes_and_glow() {
+    let mut cases = Vec::new();
+    for kind in ["sign", "wall_sign", "hanging_sign", "wall_hanging_sign"] {
+        for front in [false, true] {
+            let mut sign = Fixture::new((0, 0, 0), &format!("minecraft:poplar_{kind}"))
+                .property("waterlogged", "true");
+            sign = if kind.starts_with("wall") {
+                sign.property("facing", "east")
+            } else {
+                sign.property("rotation", "13")
+            };
+            if front {
+                sign = sign.line(0, "12").dye("red");
+            }
+            let mut component = NbtMap::new();
+            component.insert("text".into(), NbtMapValue::String("日".into()));
+            let mut back = NbtMap::new();
+            back.insert(
+                "messages".into(),
+                NbtMapValue::List(vec![NbtMapValue::Compound(component)]),
+            );
+            back.insert("color".into(), NbtMapValue::String("lime".into()));
+            back.insert("has_glowing_text".into(), NbtMapValue::Byte(1));
+            sign.back = Some(NbtMapValue::Compound(back));
+            cases.push((sign, kind));
+        }
+    }
+    let fixtures = placed(cases, 4);
+    let pack = test_pack();
+    let config = crate::mesh_config();
+    for boards in [
+        mesh_boards(&fixtures, &pack, &config),
+        mesh_decoded_boards(&fixtures, &pack, &config),
+    ] {
+        for (fixture, board) in fixtures.iter().zip(boards) {
+            let f = fixture.facing();
+            let front = board
+                .normals
+                .iter()
+                .filter(|n| n[0] * f[0] + n[2] * f[2] > 0.99)
+                .count();
+            assert_eq!(
+                front,
+                if fixture.messages[0].is_empty() { 0 } else { 4 },
+                "{}",
+                fixture.block
+            );
+            assert_eq!(
+                board.triangles - front,
+                18,
+                "one outlined back glyph on {}",
+                fixture.block
+            );
+            let green = dye_color(formatting("lime"));
+            assert!(
+                board
+                    .colors
+                    .contains(&quantized([green[0], green[1], green[2], 1.0]))
+            );
+            assert_eq!(board.colors.len(), if front == 0 { 2 } else { 3 });
+        }
+    }
+}
+
+#[test]
+fn leading_padding_is_not_a_word_break_before_the_first_glyph() {
+    let boards = mesh_decoded_boards(
+        &[Fixture::new((0, 0, 0), "minecraft:oak_sign")
+            .line(0, "     人人生而自由，在尊严")
+            .line(1, " われらは、平和を維持し")],
+        &test_pack(),
+        &crate::mesh_config(),
+    );
+    assert_eq!(boards[0].line_tops().len(), 2);
+}
+
+#[test]
+fn newer_sign_woods_keep_text_on_the_meshers_fallback_board() {
+    let fixtures = [
+        Fixture::new((0, 0, 0), "minecraft:poplar_sign")
+            .property("rotation", "14")
+            .line(0, "人人生而自由"),
+        Fixture::new((4, 0, 0), "minecraft:poplar_sign")
+            .property("rotation", "12")
+            .line(0, "The quick brown fox"),
+        Fixture::new((8, 0, 0), "minecraft:pale_oak_wall_hanging_sign")
+            .property("facing", "west")
+            .line(0, "日本語"),
+    ];
+    let boards = mesh_decoded_boards(&fixtures, &test_pack(), &crate::mesh_config());
+    for (fixture, board) in fixtures.iter().zip(boards) {
+        let facing = fixture.facing();
+        assert!(
+            board
+                .normals
+                .iter()
+                .any(|n| n[0] * facing[0] + n[2] * facing[2] > 0.99),
+            "{} has no text facing the front of the board",
+            fixture.block
+        );
     }
 }
 
