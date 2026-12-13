@@ -3,7 +3,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use nucleation::meshing::{MeshLayer, MeshOutput};
 
-use crate::{PreviewInfo, parts};
+use crate::{PreviewInfo, meshing::font, parts};
 
 /// UNORM16x4 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
 /// All multibyte values are little-endian; each part starts on a 4-byte boundary.
@@ -29,8 +29,8 @@ pub struct MeshPart {
     pub max: [f32; 3],
 }
 
-/// First-use RGBA8 sRGB pixels. Atlas zero clamps without mipmaps; other
-/// textures repeat and can generate mipmaps. The stream retains no image bytes.
+/// First-use RGBA8 sRGB pixels. Atlas zero and font pages clamp without mipmaps.
+/// Only repeating block textures can generate mipmaps. Check `repeat`, not the index.
 pub struct Texture {
     pub index: u32,
     pub pixels: Vec<u8>,
@@ -214,28 +214,38 @@ impl BatchPacker {
                 continue;
             }
             let next = count(self.textures.len() + 1)?;
+            let page = font::page(&material.texture_path);
             let texture_index = match self.textures.entry(material.texture_path) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let image = image::load_from_memory_with_format(
-                        &material.texture_png,
-                        image::ImageFormat::Png,
-                    )
-                    .map_err(|error| format!("Unable to read a block texture: {error}"))?
-                    .into_rgba8();
-                    let (width, height) = image.dimensions();
+                    let (width, height, pixels) = if let Some(page) = page {
+                        (font::SIDE, font::SIDE, font::pixels(page))
+                    } else {
+                        let image = image::load_from_memory_with_format(
+                            &material.texture_png,
+                            image::ImageFormat::Png,
+                        )
+                        .map_err(|error| format!("Unable to read a block texture: {error}"))?
+                        .into_rgba8();
+                        (image.width(), image.height(), image.into_raw())
+                    };
                     batch.textures.push(Texture {
                         index: next,
                         width,
                         height,
-                        pixels: image.into_raw(),
-                        repeat: true,
+                        pixels,
+                        repeat: page.is_none(),
                     });
                     entry.insert(next);
                     next
                 }
             };
-            append_layer(&mut batch, material.opaque, texture_index, 0)?;
+            append_layer(
+                &mut batch,
+                material.opaque,
+                texture_index,
+                u32::from(page.is_some()),
+            )?;
             append_layer(&mut batch, material.transparent, texture_index, 2)?;
         }
         batch.info.texture_count = count(self.textures.len() + 1)?;

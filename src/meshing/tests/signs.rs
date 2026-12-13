@@ -166,18 +166,25 @@ fn collect_boards(fixtures: &[Fixture], meshes: super::super::ChunkMeshes<'_>) -
     let mut boards = vec![Board::default(); fixtures.len()];
     for mesh in meshes {
         let mesh = mesh.unwrap();
-        let Some(font) = mesh.atlas.get_region(super::super::sign_board::FONT_TILE) else {
-            continue;
-        };
-        for (layer, _, _) in parts(&mesh) {
+        let font = mesh.atlas.get_region(super::super::sign_board::FONT_TILE);
+        for (layer, texture_index, _) in parts(&mesh) {
+            let font_sheet = texture_index != 0
+                && mesh
+                    .greedy_materials
+                    .get(texture_index as usize - 1)
+                    .is_some_and(|material| material.texture_path.starts_with("_font/"));
             for triangle in layer.indices.as_chunks::<3>().0 {
-                let inside = triangle.iter().all(|&index| {
-                    let uv = layer.uvs[index as usize];
-                    uv[0] >= font.u_min - 1e-6
-                        && uv[0] <= font.u_max + 1e-6
-                        && uv[1] >= font.v_min - 1e-6
-                        && uv[1] <= font.v_max + 1e-6
-                });
+                let inside = font_sheet
+                    || (texture_index == 0
+                        && font.is_some_and(|font| {
+                            triangle.iter().all(|&index| {
+                                let uv = layer.uvs[index as usize];
+                                uv[0] >= font.u_min - 1e-6
+                                    && uv[0] <= font.u_max + 1e-6
+                                    && uv[1] >= font.v_min - 1e-6
+                                    && uv[1] <= font.v_max + 1e-6
+                            })
+                        }));
                 if !inside {
                     continue;
                 }
@@ -462,6 +469,122 @@ fn every_dye_colors_its_ink_and_outline() {
 }
 
 #[test]
+fn unicode_board_text_samples_clamped_cutout_pixels_outside_the_atlas() {
+    let mut world = UniversalSchematic::new("unicode signs".into());
+    Fixture::new((0, 0, 0), "minecraft:oak_sign")
+        .line(0, "{\"text\":\"日本語\"}")
+        .build(&mut world);
+    Fixture::new((4, 0, 0), "minecraft:oak_sign")
+        .line(0, "{\"text\":\"ascii\"}")
+        .build(&mut world);
+    let pack = test_pack();
+    let config = crate::mesh_config();
+    let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
+    let meshes =
+        super::super::ChunkMeshes::from_source(&source, &pack, &config, &|| Ok(())).unwrap();
+    let mut packer = crate::batch::BatchPacker::new(None, 2, 2, f32::INFINITY);
+    let mut glyphs = 0;
+    for mesh in meshes {
+        let mesh = mesh.unwrap();
+        for key in mesh.atlas.regions.keys() {
+            assert!(
+                !key.starts_with("_font/unifont/"),
+                "a Unicode page reached the shared atlas: {key}"
+            );
+        }
+        let batch = packer.pack(mesh).unwrap();
+        for texture in batch.textures.iter().filter(|texture| !texture.repeat) {
+            assert_ne!(texture.index, 0);
+            for part in batch
+                .parts
+                .iter()
+                .filter(|part| part.texture_index == texture.index)
+            {
+                assert_eq!(part.alpha_mode, 1);
+                for quad in 0..part.vertex_count as usize / 4 {
+                    let offset = part.vertex_offset + quad * 4 * batch.vertex_stride as usize + 8;
+                    let uv =
+                        |at| f32::from_le_bytes(batch.geometry[at..at + 4].try_into().unwrap());
+                    let x = (uv(offset) * texture.width as f32).round() as usize;
+                    let y = (uv(offset + 4) * texture.height as f32).round() as usize;
+                    let ink = (y..y + 16)
+                        .map(|row| {
+                            let start = (row * texture.width as usize + x) * 4;
+                            texture.pixels[start..start + 64]
+                                .chunks_exact(4)
+                                .filter(|pixel| pixel[3] != 0)
+                                .count()
+                        })
+                        .sum::<usize>();
+                    assert!(
+                        (1..256).contains(&ink),
+                        "glyph has no coverage or fills its quad"
+                    );
+                    glyphs += 1;
+                }
+            }
+        }
+    }
+    assert!(glyphs >= 3, "missing Japanese text");
+}
+
+#[test]
+fn missing_pack_font_samples_the_unifont_a_crossbar() {
+    let mut world = UniversalSchematic::new("fallback".into());
+    Fixture::new((0, 0, 0), "minecraft:oak_sign")
+        .line(0, "A")
+        .build(&mut world);
+    let pack = super::fixtures::test_pack_with_font(None);
+    let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
+    let mesh =
+        super::super::ChunkMeshes::from_source(&source, &pack, &crate::mesh_config(), &|| Ok(()))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+    let material = mesh
+        .greedy_materials
+        .iter()
+        .find(|m| m.texture_path == "_font/unifont/00")
+        .unwrap();
+    let [u, v] = material.opaque.uvs[0];
+    let batch = crate::batch::BatchPacker::new(None, 1, 1, f32::INFINITY)
+        .pack(mesh)
+        .unwrap();
+    let texture = batch
+        .textures
+        .iter()
+        .find(|texture| !texture.repeat)
+        .unwrap();
+    let x = (u * texture.width as f32) as usize;
+    let y = (v * texture.height as f32) as usize;
+    let row = |dy: usize| {
+        let start = ((y + dy) * texture.width as usize + x) * 4;
+        texture.pixels[start..start + 32]
+            .chunks_exact(4)
+            .fold(0u8, |bits, pixel| bits << 1 | u8::from(pixel[3] != 0))
+    };
+    assert_eq!([row(4), row(9), row(10)], [0x18, 0x7e, 0x42]);
+}
+
+#[test]
+fn mixed_text_keeps_ascii_when_the_pack_font_does_not_fit() {
+    let pack = super::fixtures::test_pack_with_font(Some(super::fixtures::font_page(256, 256)));
+    let config = crate::mesh_config().with_atlas_max_size(256);
+    let fixtures = ["日", "A日", "日\u{1f600}", "日日日日日日日日日日語"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Fixture::new((i as i32 * 4, 0, 0), "minecraft:oak_sign").line(0, text))
+        .collect::<Vec<_>>();
+    let boards = mesh_boards(&fixtures, &pack, &config);
+    let one = boards[0].triangles;
+    assert!(one > 0);
+    assert_eq!(boards[1].triangles, 2 * one);
+    assert_eq!(boards[2].triangles, one, "supplementary glyph stays blank");
+    assert_eq!(boards[3].triangles, 10 * one, "ten full-width advances fit");
+}
+
+#[test]
 fn text_components_yield_their_visible_text() {
     let cases: [(&str, bool); 13] = [
         ("{\"text\":\"hi\"}", true),
@@ -474,7 +597,7 @@ fn text_components_yield_their_visible_text() {
         ("not json at all", true),
         ("{\"text\":\"say \\\"hi\\\"\"}", true),
         ("{\"text\":\"café\"}", true),
-        ("{\"text\":\"日本語\"}", false),
+        ("{\"text\":\"日本語\"}", true),
         ("{\"text\":\"§ared\"}", true),
         ("{\"text\":\"\\u0000\"}", true),
     ];
@@ -596,16 +719,8 @@ fn fonts_with_odd_pages_draw_or_skip_without_leaving_the_board() {
     for font in drawings {
         let pack = super::fixtures::test_pack_with_font(font.clone());
         let boards = mesh_boards(&fixtures, &pack, &config);
-        if font.is_none() {
-            assert_eq!(
-                boards.iter().map(|board| board.triangles).sum::<usize>(),
-                0,
-                "a pack without a font draws no glyphs"
-            );
-            continue;
-        }
         for board in &boards {
-            assert!(board.triangles > 0, "the odd font page draws no glyphs");
+            assert!(board.triangles > 0, "the font page draws no glyphs");
         }
     }
 }

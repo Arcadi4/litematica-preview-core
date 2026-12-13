@@ -5,7 +5,8 @@ use nucleation::nbt::{NbtMap, NbtValue as NbtMapValue};
 
 mod fixtures;
 mod signs;
-use fixtures::{schematic, test_pack};
+use fixtures::schematic;
+pub(crate) use fixtures::test_pack;
 
 fn area(mesh: &MeshOutput) -> f64 {
     parts(mesh)
@@ -774,6 +775,7 @@ fn generated_texture_cannot_repack_an_already_shared_atlas() {
         entities: &[],
         bounds: BoundingBox::new([0.0; 3], [1.0; 3]),
         alias_missing_refs: false,
+        font: None,
     });
     assert!(
         result.is_err(),

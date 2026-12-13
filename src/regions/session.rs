@@ -243,7 +243,7 @@ impl<'a> RegionSession<'a> {
             bounds,
             coord,
         };
-        let mesh_result = mesh::mesh_chunk(self.pack, self.atlas.atlas(), &self.config, view);
+        let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
         // Release halo palette borrows before any bookkeeping mutates the session.
         drop(context_blocks);
         for &source in &required {
@@ -759,6 +759,7 @@ fn max_each(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use nucleation::BlockState;
+    use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
     use super::*;
     use crate::regions::chunk::SECTION_CELLS;
@@ -772,6 +773,38 @@ mod tests {
     fn atlas(pack: &ResourcePackSource) -> PackAtlas {
         PackAtlas::build_for_states(pack, &[BlockState::new("minecraft:stone")], 2_048)
             .expect("stone atlas")
+    }
+
+    fn sign_atlas(pack: &ResourcePackSource) -> PackAtlas {
+        PackAtlas::build_for_states(pack, &[BlockState::new("minecraft:oak_sign")], 2_048)
+            .expect("sign atlas")
+    }
+
+    /// One standalone sign at the chunk origin whose front board carries
+    /// `text`. Board messages are JSON components, as Anvil stores them.
+    fn sign_chunk(cx: i32, cz: i32, text: &str) -> Vec<u8> {
+        let mut board = NbtCompound::new();
+        let messages: Vec<NbtTag> = [text, "", "", ""]
+            .into_iter()
+            .map(|line| NbtTag::String(format!("{{\"text\":{line:?}}}")))
+            .collect();
+        board.insert("messages", NbtTag::List(NbtList::from(messages)));
+        board.insert("color", "black".to_owned());
+        board.insert("has_glowing_text", 0i8);
+        let mut entity = NbtCompound::new();
+        entity.insert("id", "minecraft:sign".to_owned());
+        entity.insert("x", cx * 16);
+        entity.insert("y", 0i32);
+        entity.insert("z", cz * 16);
+        entity.insert("front_text", NbtTag::Compound(board));
+
+        let sign = "minecraft:oak_sign";
+        zlib_record(&chunk_with_entities(
+            cx,
+            cz,
+            &[([0, 0, 0], sign)],
+            vec![NbtTag::Compound(entity)],
+        ))
     }
 
     fn options(chunk_size: u16) -> RegionSessionOptions {
@@ -1027,6 +1060,89 @@ mod tests {
         let warnings = session.take_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("r.<x>.<z>.mca"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_unicode_font_page_is_published_once_and_reused_after_release() {
+        let pack = crate::meshing::tests::test_pack();
+        let directory = temp_dir("session-font-page");
+        // Both boards draw different characters from U+0400..U+04FF.
+        let path = write_region(
+            &directory,
+            (0, 0),
+            &[
+                ((0, 0), sign_chunk(0, 0, "\u{0410}\u{0411}")),
+                ((1, 0), sign_chunk(1, 0, "\u{0412}\u{0413}")),
+            ],
+        );
+        let mut session = RegionSession::open(
+            std::slice::from_ref(&path),
+            &pack,
+            sign_atlas(&pack),
+            options(16),
+            &|| Ok(()),
+        )
+        .unwrap();
+        session.take_atlas();
+        session.set_requests(&[(0, 0, 0), (1, 0, 0)]);
+
+        let first = match session.step(&|| Ok(())).unwrap() {
+            RegionStep::Batch(batch) => batch,
+            _ => panic!("missing first sign batch: {:?}", session.take_warnings()),
+        };
+        assert_eq!(first.chunk_coord, Some((0, 0, 0)));
+        assert_eq!(
+            first.textures.len(),
+            1,
+            "the first sign chunk publishes its Unicode page"
+        );
+        let page = &first.textures[0];
+        assert_eq!((page.width, page.height), (256, 256));
+        assert_eq!(page.pixels.len(), 256 * 256 * 4);
+        assert!(!page.repeat, "a Unicode page is clamped, not repeated");
+
+        let second = match session.step(&|| Ok(())).unwrap() {
+            RegionStep::Batch(batch) => batch,
+            _ => panic!("the second sign chunk should produce a batch"),
+        };
+        assert_eq!(second.chunk_coord, Some((1, 0, 0)));
+        assert!(
+            second
+                .parts
+                .iter()
+                .any(|part| part.texture_index == page.index && part.alpha_mode == 1)
+        );
+        assert!(
+            second.textures.is_empty(),
+            "different signs on the same Unicode page must reuse the published texture"
+        );
+        assert!(matches!(
+            session.step(&|| Ok(())).unwrap(),
+            RegionStep::Idle
+        ));
+
+        session.release(&[(0, 0, 0), (1, 0, 0)]);
+        assert!(session.resident().is_empty());
+        // A re-request after release must not republish the session texture.
+        session.set_requests(&[(1, 0, 0), (0, 0, 0)]);
+        for chunk in [(1, 0, 0), (0, 0, 0)] {
+            let batch = match session.step(&|| Ok(())).unwrap() {
+                RegionStep::Batch(batch) => batch,
+                _ => panic!("chunk {chunk:?} should produce a batch"),
+            };
+            assert_eq!(batch.chunk_coord, Some(chunk));
+            assert!(
+                batch
+                    .parts
+                    .iter()
+                    .any(|part| part.texture_index == page.index && part.alpha_mode == 1)
+            );
+            assert!(
+                batch.textures.is_empty(),
+                "chunk {chunk:?} reused the session texture after release"
+            );
+        }
         let _ = std::fs::remove_dir_all(directory);
     }
 }

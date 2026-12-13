@@ -144,7 +144,7 @@ pub fn mesh_config() -> MeshConfig {
 }
 
 /// Enumerate non-empty geometry layers with their material and alpha-class indices.
-/// Greedy materials use independent repeating textures rather than atlas UVs.
+/// Independent textures are repeating block materials or clamped font pages.
 pub(crate) fn parts(mesh: &MeshOutput) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
     [
         (&mesh.opaque, 0, 0),
@@ -154,7 +154,11 @@ pub(crate) fn parts(mesh: &MeshOutput) -> impl Iterator<Item = (&MeshLayer, u32,
     .into_iter()
     .chain(mesh.greedy_materials.iter().enumerate().flat_map(|(i, m)| {
         [
-            (&m.opaque, i as u32 + 1, 0),
+            (
+                &m.opaque,
+                i as u32 + 1,
+                u32::from(meshing::font::page(&m.texture_path).is_some()),
+            ),
             (&m.transparent, i as u32 + 1, 2),
         ]
     }))

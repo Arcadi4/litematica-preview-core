@@ -99,6 +99,8 @@ pub(crate) struct MeshParams<'a> {
     /// instead of repacking. Sessions need this; other callers keep the strict
     /// "no late atlas change" behavior.
     pub(crate) alias_missing_refs: bool,
+    /// ASCII advances measured once for the shared atlas.
+    pub(crate) font: Option<&'a super::sign_board::Metrics>,
 }
 
 pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
@@ -115,6 +117,7 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         entities,
         bounds,
         alias_missing_refs,
+        font,
     } = params;
     // All halo entries participate in neighbor queries; only `blocks` are emitted.
     if config.cull_hidden_faces {
@@ -276,10 +279,21 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         }
         output.atlas = supplied;
     }
-    if let Some(font) = shared_atlas.get_region(super::sign_board::FONT_TILE) {
+    if !boards.is_empty() {
+        let ascii = font.zip(shared_atlas.get_region(super::sign_board::FONT_TILE));
+        let mut pages = std::collections::BTreeMap::new();
         for (position, state) in boards {
-            super::sign_board::emit(pack, font, &palette[state], position, &mut output.cutout);
+            super::sign_board::emit(
+                ascii,
+                &palette[state],
+                position,
+                &mut output.cutout,
+                &mut pages,
+            );
         }
+        output
+            .greedy_materials
+            .extend(pages.into_iter().map(super::font::material));
     }
     tighten_layer(&mut output.opaque);
     tighten_layer(&mut output.cutout);

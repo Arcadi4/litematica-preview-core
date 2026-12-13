@@ -434,10 +434,20 @@ pub(crate) mod fixtures {
     /// One section at y=0 with a two-state palette. `blocks` are chunk-local
     /// positions and names.
     pub(crate) fn chunk_nbt(cx: i32, cz: i32, blocks: &[([i32; 3], &str)]) -> Vec<u8> {
+        chunk_with_entities(cx, cz, blocks, Vec::new())
+    }
+
+    pub(crate) fn chunk_with_entities(
+        cx: i32,
+        cz: i32,
+        blocks: &[([i32; 3], &str)],
+        entities: Vec<NbtTag>,
+    ) -> Vec<u8> {
+        let state = blocks.first().map_or("minecraft:stone", |entry| entry.1);
         let mut palette = NbtCompound::new();
         let states = vec![
             NbtTag::Compound(palette_state("minecraft:air")),
-            NbtTag::Compound(palette_state("minecraft:stone")),
+            NbtTag::Compound(palette_state(state)),
         ];
         palette.insert("palette", NbtTag::List(NbtList::from(states)));
         let mut cells = vec![0u16; 4096];
@@ -460,6 +470,9 @@ pub(crate) mod fixtures {
             "sections",
             NbtTag::List(NbtList::from(vec![NbtTag::Compound(section)])),
         );
+        if !entities.is_empty() {
+            root.insert("block_entities", NbtTag::List(NbtList::from(entities)));
+        }
         let mut bytes = Vec::new();
         quartz_nbt::io::write_nbt(
             &mut bytes,
