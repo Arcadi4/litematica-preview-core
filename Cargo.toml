@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/Arcadi4/litematica-preview-core"
 keywords = ["minecraft", "schematic", "litematic", "meshing"]
 categories = ["graphics", "parser-implementations"]
-include = ["Cargo.toml", "src/**", "LICENSE", "ThirdParty/*.txt"]
+include = ["Cargo.toml", "src/**", "assets/font/**", "LICENSE", "ThirdParty/*.txt"]
 autotests = false
 
 [lib]

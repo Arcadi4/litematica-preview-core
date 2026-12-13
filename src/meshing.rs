@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 pub(crate) mod atlas;
 pub(crate) mod builder;
+pub(crate) mod font;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
@@ -979,6 +980,7 @@ pub(super) struct ChunkMeshes<'a> {
     atlas: TextureAtlas,
     atlas_only: Vec<bool>,
     wet: Vec<builder::Wet>,
+    font: Option<font::FontPlan>,
 }
 
 impl<'a> ChunkMeshes<'a> {
@@ -991,6 +993,7 @@ impl<'a> ChunkMeshes<'a> {
         current()?;
         let config = mesher_config(config);
         let atlas = source.atlas(pack, &config)?;
+        let font = font::FontPlan::from_blocks(&source.palette);
         let atlas_only: Vec<bool> = if config.greedy_meshing {
             // Per-palette-state verdicts are independent lookups over the same
             // shared pack, so they shard cleanly; each worker rebuilds one
@@ -1013,6 +1016,7 @@ impl<'a> ChunkMeshes<'a> {
             atlas,
             atlas_only,
             wet,
+            font,
         })
     }
 
@@ -1069,6 +1073,7 @@ impl<'a> ChunkMeshes<'a> {
             entities,
             bounds,
             alias_missing_refs: false,
+            font: self.font.as_ref(),
         })?;
         mesh.chunk_coord = self.source.chunk_size.map(|_| *coord);
         Ok(mesh)

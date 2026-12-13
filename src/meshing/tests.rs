@@ -774,6 +774,7 @@ fn generated_texture_cannot_repack_an_already_shared_atlas() {
         entities: &[],
         bounds: BoundingBox::new([0.0; 3], [1.0; 3]),
         alias_missing_refs: false,
+        font: None,
     });
     assert!(
         result.is_err(),

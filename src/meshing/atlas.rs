@@ -69,6 +69,7 @@ fn discovery_config(config: &MesherConfig) -> MesherConfig {
 pub(crate) struct TileSet {
     discovery: MesherConfig,
     padding: u32,
+    max_size: u32,
     tiles: Vec<(String, TextureData)>,
     discovered: HashSet<String>,
     /// Texture references a model produced that have no tile. They alias the
@@ -93,6 +94,7 @@ impl TileSet {
         Ok(Self {
             discovery,
             padding: config.atlas_padding,
+            max_size: config.atlas_max_size,
             tiles,
             discovered,
             missing: HashSet::new(),
@@ -184,6 +186,12 @@ impl TileSet {
             return;
         }
         if let Some(font) = super::sign_board::font_tile(pack) {
+            let padding = self.padding * 2;
+            if font.width.saturating_add(padding) > self.max_size
+                || font.height.saturating_add(padding) > self.max_size
+            {
+                return;
+            }
             self.tiles
                 .push((super::sign_board::FONT_TILE.to_owned(), font));
             self.discovered

@@ -169,15 +169,21 @@ fn collect_boards(fixtures: &[Fixture], meshes: super::super::ChunkMeshes<'_>) -
         let Some(font) = mesh.atlas.get_region(super::super::sign_board::FONT_TILE) else {
             continue;
         };
-        for (layer, _, _) in parts(&mesh) {
+        for (layer, texture_index, _) in parts(&mesh) {
+            let font_sheet = texture_index != 0
+                && mesh
+                    .greedy_materials
+                    .get(texture_index as usize - 1)
+                    .is_some_and(|material| material.texture_path.starts_with("_font/"));
             for triangle in layer.indices.as_chunks::<3>().0 {
-                let inside = triangle.iter().all(|&index| {
-                    let uv = layer.uvs[index as usize];
-                    uv[0] >= font.u_min - 1e-6
-                        && uv[0] <= font.u_max + 1e-6
-                        && uv[1] >= font.v_min - 1e-6
-                        && uv[1] <= font.v_max + 1e-6
-                });
+                let inside = font_sheet
+                    || triangle.iter().all(|&index| {
+                        let uv = layer.uvs[index as usize];
+                        uv[0] >= font.u_min - 1e-6
+                            && uv[0] <= font.u_max + 1e-6
+                            && uv[1] >= font.v_min - 1e-6
+                            && uv[1] <= font.v_max + 1e-6
+                    });
                 if !inside {
                     continue;
                 }
@@ -462,6 +468,45 @@ fn every_dye_colors_its_ink_and_outline() {
 }
 
 #[test]
+fn unicode_board_text_draws_from_generated_sheets_not_the_atlas() {
+    let mut world = UniversalSchematic::new("unicode signs".into());
+    Fixture::new((0, 0, 0), "minecraft:oak_sign")
+        .line(0, "{\"text\":\"日本語\"}")
+        .build(&mut world);
+    Fixture::new((4, 0, 0), "minecraft:oak_sign")
+        .line(0, "{\"text\":\"ascii\"}")
+        .build(&mut world);
+    let pack = test_pack();
+    let config = crate::mesh_config();
+    let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
+    let meshes =
+        super::super::ChunkMeshes::from_source(&source, &pack, &config, &|| Ok(())).unwrap();
+    let mut sheets = 0;
+    for mesh in meshes {
+        let mesh = mesh.unwrap();
+        for key in mesh.atlas.regions.keys() {
+            assert!(
+                !key.starts_with("_font/unifont/"),
+                "a Unicode page reached the shared atlas: {key}"
+            );
+        }
+        for material in &mesh.greedy_materials {
+            if !material.texture_path.starts_with("_font/unifont/") {
+                continue;
+            }
+            assert!(!material.opaque.indices.is_empty());
+            let sheet =
+                image::load_from_memory_with_format(&material.texture_png, image::ImageFormat::Png)
+                    .expect("generated sheet PNG")
+                    .to_rgba8();
+            assert_eq!(sheet.dimensions(), (256, 256));
+            sheets += 1;
+        }
+    }
+    assert!(sheets > 0, "no Unifont sheet was generated");
+}
+
+#[test]
 fn text_components_yield_their_visible_text() {
     let cases: [(&str, bool); 13] = [
         ("{\"text\":\"hi\"}", true),
@@ -474,7 +519,7 @@ fn text_components_yield_their_visible_text() {
         ("not json at all", true),
         ("{\"text\":\"say \\\"hi\\\"\"}", true),
         ("{\"text\":\"café\"}", true),
-        ("{\"text\":\"日本語\"}", false),
+        ("{\"text\":\"日本語\"}", true),
         ("{\"text\":\"§ared\"}", true),
         ("{\"text\":\"\\u0000\"}", true),
     ];
@@ -596,16 +641,8 @@ fn fonts_with_odd_pages_draw_or_skip_without_leaving_the_board() {
     for font in drawings {
         let pack = super::fixtures::test_pack_with_font(font.clone());
         let boards = mesh_boards(&fixtures, &pack, &config);
-        if font.is_none() {
-            assert_eq!(
-                boards.iter().map(|board| board.triangles).sum::<usize>(),
-                0,
-                "a pack without a font draws no glyphs"
-            );
-            continue;
-        }
         for board in &boards {
-            assert!(board.triangles > 0, "the odd font page draws no glyphs");
+            assert!(board.triangles > 0, "the font page draws no glyphs");
         }
     }
 }

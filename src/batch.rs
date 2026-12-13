@@ -214,6 +214,8 @@ impl BatchPacker {
                 continue;
             }
             let next = count(self.textures.len() + 1)?;
+            let font_material = material.texture_path.starts_with("_font/");
+            let repeat = !font_material;
             let texture_index = match self.textures.entry(material.texture_path) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
@@ -229,13 +231,20 @@ impl BatchPacker {
                         width,
                         height,
                         pixels: image.into_raw(),
-                        repeat: true,
+                        repeat,
                     });
                     entry.insert(next);
                     next
                 }
             };
-            append_layer(&mut batch, material.opaque, texture_index, 0)?;
+            // Font sheets carry glyph coverage in alpha, so their opaque layer
+            // must alpha-test like the cutout layer instead of filling the quad.
+            append_layer(
+                &mut batch,
+                material.opaque,
+                texture_index,
+                if font_material { 1 } else { 0 },
+            )?;
             append_layer(&mut batch, material.transparent, texture_index, 2)?;
         }
         batch.info.texture_count = count(self.textures.len() + 1)?;

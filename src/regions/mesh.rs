@@ -8,6 +8,7 @@ use schematic_mesher::{BlockPosition, BoundingBox, InputBlock, MeshOutput};
 use crate::meshing::{
     self, EntityInstance,
     builder::{self, MeshParams, Wet},
+    font::FontPlan,
 };
 
 /// Everything one mesh chunk contributes. Positions are absolute world blocks.
@@ -54,6 +55,11 @@ pub(crate) fn mesh_chunk(
     let config = meshing::mesher_config(config);
     let coord = view.coord;
     let bounds = view.bounds;
+    let font = FontPlan::from_blocks(
+        view.blocks
+            .iter()
+            .filter_map(|(_, state)| view.palette.get(*state as usize)),
+    );
     let mut output = builder::mesh(MeshParams {
         pack: pack.pack(),
         config: &config,
@@ -67,6 +73,7 @@ pub(crate) fn mesh_chunk(
         entities: view.entities,
         bounds,
         alias_missing_refs: true,
+        font: font.as_ref(),
     })?;
     output.chunk_coord = Some(coord);
     output.bounds = bounds;

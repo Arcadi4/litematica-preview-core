@@ -17,7 +17,9 @@ use schematic_mesher::atlas::AtlasRegion;
 use schematic_mesher::mesher::entity::{BlockEntityType, SignWood, generate_entity_geometry};
 use schematic_mesher::resource_pack::{ResourcePack, TextureData};
 use schematic_mesher::{BlockPosition, InputBlock, MeshLayer};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+use super::font::FontPlan;
 
 /// Shared atlas key of the font page that glyph quads sample.
 pub(super) const FONT_TILE: &str = "_font/ascii";
@@ -96,10 +98,22 @@ pub(super) fn strip(block: &InputBlock) -> Option<InputBlock> {
     Some(plain)
 }
 
-/// The font page as an atlas tile, or `None` when the pack has no font.
+/// The Mojangles page as an atlas tile. Packs without one fall back to the
+/// embedded page, so a minimal pack still draws ASCII.
 pub(crate) fn font_tile(pack: &ResourcePack) -> Option<TextureData> {
-    pack.get_texture("font/ascii")
-        .map(|texture| texture.first_frame())
+    super::font::ascii_tile(pack)
+}
+
+/// Every visible character in the board's four slots.
+pub(super) fn collect_characters(block: &InputBlock, characters: &mut BTreeSet<char>) {
+    for index in 1..=LINES {
+        let Some(raw) = block.properties.get(&format!("text{index}")) else {
+            continue;
+        };
+        if let Some(line) = line(raw, [0.0; 3]) {
+            characters.extend(line.text.chars());
+        }
+    }
 }
 
 /// Append the board text of one sign as quads that sample `font`.
@@ -108,17 +122,16 @@ pub(crate) fn font_tile(pack: &ResourcePack) -> Option<TextureData> {
 /// stripped copy. `font` is the font tile's region in the shared atlas.
 pub(super) fn emit(
     pack: &ResourcePack,
-    font: &AtlasRegion,
+    font: Option<&AtlasRegion>,
+    unicode: Option<&FontPlan>,
     block: &InputBlock,
     position: BlockPosition,
-    cutout: &mut MeshLayer,
+    sinks: &mut [MeshLayer],
 ) {
     let Some(lines) = lines(block) else {
         return;
     };
-    let Some(metrics) = Metrics::load(pack) else {
-        return;
-    };
+    let metrics = Metrics::load(pack);
     let Some(entity) = entity_type(block) else {
         return;
     };
@@ -130,15 +143,16 @@ pub(super) fn emit(
         position.z as f32 - 0.5,
     ];
     let mut glyphs = Glyphs {
-        metrics: &metrics,
+        metrics: metrics.as_ref(),
         font,
+        unicode,
         lines: &lines,
         glow: block
             .properties
             .get("glowing")
             .is_some_and(|value| value == "true"),
         hanging: matches!(entity, BlockEntityType::HangingSign { .. }),
-        cutout,
+        sinks,
     };
     for frame in frames(&vertices, block) {
         glyphs.write(&frame, origin);
@@ -419,12 +433,14 @@ fn facing(properties: &HashMap<String, String>) -> Option<[f32; 3]> {
 
 /// Glyph layout for one board.
 struct Glyphs<'a> {
-    metrics: &'a Metrics,
-    font: &'a AtlasRegion,
+    metrics: Option<&'a Metrics>,
+    font: Option<&'a AtlasRegion>,
+    unicode: Option<&'a FontPlan>,
     lines: &'a [Option<Line>],
     glow: bool,
     hanging: bool,
-    cutout: &'a mut MeshLayer,
+    /// Index 0 is the cutout layer; the next slots are one per Unifont sheet.
+    sinks: &'a mut [MeshLayer],
 }
 
 impl Glyphs<'_> {
@@ -444,9 +460,20 @@ impl Glyphs<'_> {
         let blocks_per_pixel = TEXT_UNIT * text_scale;
         let width = length(frame.right) / blocks_per_pixel;
         let height = length(frame.down) / blocks_per_pixel;
-        let glyph_height = self.metrics.cell_h as f32;
         let margin = (height - LINES as f32 * line_height) / 2.0;
         let glow = self.glow;
+        let metrics = self.metrics;
+        let font = self.font;
+        let unicode = self.unicode;
+        let advance = |character: char| -> f32 {
+            if character.is_ascii() {
+                metrics.map_or(BLANK_ADVANCE, |metrics| metrics.advance(character))
+            } else {
+                unicode
+                    .and_then(|font| font.glyph(character))
+                    .map_or(BLANK_ADVANCE, super::font::Glyph::advance)
+            }
+        };
         for (index, line) in self.lines.iter().enumerate() {
             let Some(line) = line else {
                 continue;
@@ -459,26 +486,63 @@ impl Glyphs<'_> {
                     shade(line.color)
                 }
             });
-            let visible = truncate(&line.text, line_width, |c| self.metrics.advance(c));
-            let advance: f32 = visible.chars().map(|c| self.metrics.advance(c)).sum();
-            let mut cursor = (width - advance).max(0.0) / 2.0;
+            let visible = truncate(&line.text, line_width, advance);
+            let total: f32 = visible.chars().map(advance).sum();
+            let mut cursor = (width - total).max(0.0) / 2.0;
             let top = margin + index as f32 * line_height;
             for character in visible.chars() {
-                let step = self.metrics.advance(character);
+                let step = advance(character);
                 if cursor + step > width {
                     break;
                 }
-                if let Some(cell) = self.metrics.cell(character) {
+                let glyph = if character.is_ascii() {
+                    metrics
+                        .and_then(|metrics| metrics.cell(character).map(|cell| (metrics, cell)))
+                        .and_then(|(metrics, cell)| {
+                            font.map(|font| {
+                                (
+                                    0,
+                                    [font.u_min, font.v_min, font.u_max, font.v_max],
+                                    cell,
+                                    step,
+                                    metrics.cell_h as f32,
+                                )
+                            })
+                        })
+                } else {
+                    unicode.and_then(|font| {
+                        font.glyph(character).map(|glyph| {
+                            let cell = glyph.cell();
+                            (
+                                1 + glyph.sheet(),
+                                [0.0, 0.0, 1.0, 1.0],
+                                Cell {
+                                    u_min: cell[0],
+                                    v_min: cell[1],
+                                    u_max: cell[2],
+                                    v_max: cell[3],
+                                },
+                                glyph.width(),
+                                glyph.height(),
+                            )
+                        })
+                    })
+                };
+                if let Some((sink, region, cell, glyph_width, glyph_height)) = glyph {
+                    let quad_width = glyph_width / width;
+                    let quad_height = glyph_height / height;
                     if let Some(outline) = outline {
                         for (dx, dy) in GLOW_OFFSETS {
                             self.quad(
                                 frame,
                                 block,
                                 Quad {
+                                    sink,
+                                    region,
                                     x: (cursor + dx) / width,
                                     y: (top + dy) / height,
-                                    width: step / width,
-                                    height: glyph_height / height,
+                                    width: quad_width,
+                                    height: quad_height,
                                     cell,
                                     color: outline,
                                     outset: FACE_OFFSET * GLOW_DEPTH,
@@ -490,10 +554,12 @@ impl Glyphs<'_> {
                         frame,
                         block,
                         Quad {
+                            sink,
+                            region,
                             x: cursor / width,
                             y: top / height,
-                            width: step / width,
-                            height: glyph_height / height,
+                            width: quad_width,
+                            height: quad_height,
                             cell,
                             color: ink,
                             outset: FACE_OFFSET,
@@ -509,7 +575,11 @@ impl Glyphs<'_> {
         let Some(quad) = clip(quad) else {
             return;
         };
-        let base = self.cutout.positions.len() as u32;
+        let sink = quad.sink;
+        let Some(layer) = self.sinks.get_mut(sink) else {
+            return;
+        };
+        let base = layer.positions.len() as u32;
         let corners = [
             (quad.x, quad.y),
             (quad.x + quad.width, quad.y),
@@ -531,29 +601,28 @@ impl Glyphs<'_> {
                     + frame.down[axis] * y
                     + frame.normal[axis] * quad.outset;
             }
-            self.cutout.positions.push(position);
-            self.cutout.normals.push(frame.normal);
-            self.cutout.uvs.push([
-                self.font.u_min + (self.font.u_max - self.font.u_min) * u,
-                self.font.v_min + (self.font.v_max - self.font.v_min) * v,
+            layer.positions.push(position);
+            layer.normals.push(frame.normal);
+            layer.uvs.push([
+                quad.region[0] + (quad.region[2] - quad.region[0]) * u,
+                quad.region[1] + (quad.region[3] - quad.region[1]) * v,
             ]);
-            self.cutout
+            layer
                 .colors
                 .push([quad.color[0], quad.color[1], quad.color[2], 1.0]);
         }
-        self.cutout.indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 2,
-            base,
-            base + 2,
-            base + 3,
-        ]);
+        layer
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
 /// One glyph quad in board fractions.
 struct Quad {
+    /// Draw target: 0 is the cutout layer, the rest are Unifont sheets.
+    sink: usize,
+    /// Texture region the cell fractions map into.
+    region: [f32; 4],
     x: f32,
     y: f32,
     width: f32,
@@ -657,7 +726,7 @@ struct Metrics {
 
 impl Metrics {
     fn load(pack: &ResourcePack) -> Option<Self> {
-        let page = pack.get_texture("font/ascii")?;
+        let page = super::font::ascii_tile(pack)?;
         let (width, height) = (page.width, page.height);
         let cell_w = width / 16;
         let cell_h = height / 16;

@@ -99,6 +99,8 @@ pub(crate) struct MeshParams<'a> {
     /// instead of repacking. Sessions need this; other callers keep the strict
     /// "no late atlas change" behavior.
     pub(crate) alias_missing_refs: bool,
+    /// Used Unifont glyphs for this source, copied into clamped sheet textures.
+    pub(crate) font: Option<&'a super::font::FontPlan>,
 }
 
 pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
@@ -115,6 +117,7 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         entities,
         bounds,
         alias_missing_refs,
+        font,
     } = params;
     // All halo entries participate in neighbor queries; only `blocks` are emitted.
     if config.cull_hidden_faces {
@@ -276,9 +279,27 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         }
         output.atlas = supplied;
     }
-    if let Some(font) = shared_atlas.get_region(super::sign_board::FONT_TILE) {
-        for (position, state) in boards {
-            super::sign_board::emit(pack, font, &palette[state], position, &mut output.cutout);
+    if !boards.is_empty() {
+        let ascii = shared_atlas.get_region(super::sign_board::FONT_TILE);
+        let sheets = font.map_or(0, super::font::FontPlan::sheet_count);
+        if ascii.is_some() || sheets != 0 {
+            let mut sinks = Vec::with_capacity(1 + sheets);
+            sinks.push(std::mem::take(&mut output.cutout));
+            sinks.extend((0..sheets).map(|_| MeshLayer::new()));
+            for (position, state) in boards {
+                super::sign_board::emit(pack, ascii, font, &palette[state], position, &mut sinks);
+            }
+            output.cutout = sinks.remove(0);
+            if let Some(font) = font {
+                for (index, layer) in sinks.into_iter().enumerate() {
+                    if layer.indices.is_empty() {
+                        continue;
+                    }
+                    if let Some(material) = font.material(index, layer) {
+                        output.greedy_materials.push(material);
+                    }
+                }
+            }
         }
     }
     tighten_layer(&mut output.opaque);
