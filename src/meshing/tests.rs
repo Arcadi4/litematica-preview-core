@@ -5,7 +5,8 @@ use nucleation::nbt::{NbtMap, NbtValue as NbtMapValue};
 
 mod fixtures;
 mod signs;
-use fixtures::{schematic, test_pack};
+use fixtures::schematic;
+pub(crate) use fixtures::test_pack;
 
 fn area(mesh: &MeshOutput) -> f64 {
     parts(mesh)

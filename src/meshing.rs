@@ -1394,4 +1394,4 @@ fn dye_color_name(color: u8) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
