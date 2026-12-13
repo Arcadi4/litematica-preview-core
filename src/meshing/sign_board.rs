@@ -194,13 +194,17 @@ fn lines(block: &InputBlock) -> Option<Vec<Option<Line>>> {
 /// One board line: the visible text and its color.
 fn line(raw: &str, dye: [f32; 3]) -> Option<Line> {
     let (mut text, declared) = match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(value) => {
+        Ok(
+            value @ (serde_json::Value::String(_)
+            | serde_json::Value::Object(_)
+            | serde_json::Value::Array(_)),
+        ) => {
             let mut text = String::new();
             let mut color = None;
             component(&value, &mut text, &mut color);
             (text, color)
         }
-        Err(_) => (raw.to_owned(), None),
+        _ => (raw.to_owned(), None),
     };
     let mut code = None;
     text = codes(&text, &mut code);
