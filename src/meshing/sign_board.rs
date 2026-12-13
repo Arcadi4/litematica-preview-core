@@ -607,7 +607,7 @@ struct Quad {
 /// The leading part of `text` that vanilla keeps on one board line: words stay
 /// whole while they fit `max`, and a word too wide for the board is cut by that
 /// width. Vanilla wraps the line and draws only its first row.
-fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> String {
+fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> &str {
     let mut end = 0;
     let mut width = 0.0;
     for (index, character) in text.char_indices() {
@@ -622,10 +622,11 @@ fn truncate(text: &str, max: f32, advance: impl Fn(char) -> f32) -> String {
     if end < text.len()
         && !text[end..].starts_with(' ')
         && let Some(space) = kept.rfind(' ')
+        && !kept[..space].trim_start_matches(' ').is_empty()
     {
         kept = &kept[..space];
     }
-    kept.trim_end_matches(' ').to_owned()
+    kept.trim_end_matches(' ')
 }
 
 /// Vanilla's ink for a dye at its plain brightness.
