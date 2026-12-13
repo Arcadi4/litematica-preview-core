@@ -63,9 +63,9 @@ There is no Node.js tooling; every task is a cargo command.
   sign input's `text1`..`text4`, `color`, and `glowing` properties, with the dye
   name mapped to its formatting color. `meshing/sign_board.rs` holds those
   properties back from the mesher, so the mesher draws the plain board. The
-  module draws the characters as quads that sample one Mojangles tile; ASCII
-  comes from that tile, while the other BMP characters are copied from the
-  embedded Unifont pages into generated clamped sheets under `_font/unifont/`.
+  module draws ASCII from the pack's font tile when it fits. Other BMP glyphs
+  and fallback ASCII use GNU Unifont. Each high byte selects one immutable
+  clamped cutout page under `_font/unifont/`, expanded to RGBA on first use.
   The shared block atlas never carries a Unicode page. Each line keeps the slot
   it was typed into. Layout copies vanilla's sign renderers: a 10 pixel line
   (9 when hanging) at the model's two thirds (nine tenths when hanging) text
