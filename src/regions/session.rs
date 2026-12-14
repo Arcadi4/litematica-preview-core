@@ -57,6 +57,7 @@ pub struct RegionSession<'a> {
     atlas: PackAtlas,
     config: MeshConfig,
     chunk_size: i32,
+    horizontal_halo: bool,
     thread_count: usize,
     /// `None` marks absent, unreadable or external source columns.
     loaded: HashMap<SourceChunk, Option<DecodedChunk>>,
@@ -127,6 +128,7 @@ impl<'a> RegionSession<'a> {
             atlas,
             config: crate::mesh_config(),
             chunk_size,
+            horizontal_halo: true,
             thread_count: usize::from(options.preview.thread_count.unwrap_or(1)),
             loaded: HashMap::new(),
             column_lru: VecDeque::new(),
@@ -154,6 +156,26 @@ impl<'a> RegionSession<'a> {
         })
     }
 
+    /// Mesh independently unloadable full-height columns. Horizontal cuts
+    /// retain their faces even when the adjacent region exists on disk.
+    /// Vertical slices still share a halo, so load and release them together.
+    pub fn open_columns(
+        paths: &[PathBuf],
+        pack: &'a ResourcePackSource,
+        atlas: PackAtlas,
+        options: RegionSessionOptions,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, DecodeFailure> {
+        let mut session = Self::open(paths, pack, atlas, options, current)?;
+        if session.chunk_size % 16 != 0 {
+            return Err(DecodeFailure::Format(
+                "Column meshes must align to 16-block Anvil chunks.".into(),
+            ));
+        }
+        session.horizontal_halo = false;
+        Ok(session)
+    }
+
     /// Replaces the pending queue with `chunks` in the given order. Resident
     /// chunks are skipped; everything no longer wanted is cancelled.
     pub fn set_requests(&mut self, chunks: &[(i32, i32, i32)]) {
@@ -164,10 +186,8 @@ impl<'a> RegionSession<'a> {
             if self.mesh.contains_key(&chunk) || !self.queued.insert(chunk) {
                 continue;
             }
-            for column in required_columns(
-                mesh_bounds(chunk, self.chunk_size).0,
-                mesh_bounds(chunk, self.chunk_size).1,
-            ) {
+            let (min, max) = mesh_bounds(chunk, self.chunk_size);
+            for column in required_columns(min, max, self.horizontal_halo) {
                 *self.queued_columns.entry(column).or_insert(0) += 1;
             }
             self.queue.push_back(chunk);
@@ -184,7 +204,7 @@ impl<'a> RegionSession<'a> {
         };
         self.queued.remove(&coord);
         let (mesh_min, mesh_max) = mesh_bounds(coord, self.chunk_size);
-        let required = required_columns(mesh_min, mesh_max);
+        let required = required_columns(mesh_min, mesh_max, self.horizontal_halo);
         for column in &required {
             if let Some(count) = self.queued_columns.get_mut(column) {
                 *count = count.saturating_sub(1);
@@ -200,7 +220,6 @@ impl<'a> RegionSession<'a> {
             .collect();
         self.load_columns(&missing, current)?;
         current()?;
-        self.ensure_palette_vectors();
 
         let Gathered {
             blocks,
@@ -217,6 +236,15 @@ impl<'a> RegionSession<'a> {
             mesh_min,
             mesh_max,
         )?;
+        for &source in &required {
+            self.touch_column(source);
+        }
+        self.trim_columns();
+        if blocks.is_empty() && entities.is_empty() {
+            self.store_empty(coord, 0, block_entities, None);
+            return Ok(RegionStep::Empty(coord));
+        }
+        self.ensure_palette_vectors();
         let context_blocks: Vec<(BlockPosition, &InputBlock)> = context
             .iter()
             .map(|&(position, index)| {
@@ -244,14 +272,6 @@ impl<'a> RegionSession<'a> {
             coord,
         };
         let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
-        // Release halo palette borrows before any bookkeeping mutates the session.
-        drop(context_blocks);
-        for &source in &required {
-            if self.loaded.contains_key(&source) {
-                self.touch_column(source);
-            }
-        }
-        self.trim_columns();
 
         let layers =
             blocks
@@ -355,7 +375,7 @@ impl<'a> RegionSession<'a> {
         for coord in &removed {
             if self.queued.remove(coord) {
                 let (mesh_min, mesh_max) = mesh_bounds(*coord, self.chunk_size);
-                for column in required_columns(mesh_min, mesh_max) {
+                for column in required_columns(mesh_min, mesh_max, self.horizontal_halo) {
                     if let Some(count) = self.queued_columns.get_mut(&column) {
                         *count = count.saturating_sub(1);
                         if *count == 0 {
@@ -375,6 +395,11 @@ impl<'a> RegionSession<'a> {
 
     pub fn is_resident(&self, chunk: (i32, i32, i32)) -> bool {
         self.mesh.contains_key(&chunk)
+    }
+
+    /// Bytes reclaimed by releasing this coordinate, excluding shared textures and columns.
+    pub fn geometry_bytes(&self, chunk: (i32, i32, i32)) -> usize {
+        self.mesh.get(&chunk).map_or(0, |entry| entry.bytes)
     }
 
     pub fn take_atlas(&mut self) -> Option<Texture> {
@@ -720,8 +745,12 @@ fn mesh_bounds(coord: ChunkCoord, size: i32) -> ([i64; 3], [i64; 3]) {
     (min, min.map(|value| value + size))
 }
 
-fn required_columns(min: [i64; 3], max: [i64; 3]) -> Vec<SourceChunk> {
-    let (min, max) = (expand_min(min), expand_max(max));
+fn required_columns(min: [i64; 3], max: [i64; 3], horizontal_halo: bool) -> Vec<SourceChunk> {
+    let (min, max) = if horizontal_halo {
+        (expand_min(min), expand_max(max))
+    } else {
+        (min, max)
+    };
     let first_x = (min[0].div_euclid(16)) as i32;
     let last_x = ((max[0] - 1).div_euclid(16)) as i32;
     let first_z = (min[2].div_euclid(16)) as i32;
@@ -824,6 +853,33 @@ mod tests {
 
     fn entry_bytes(geometry: usize, parts: usize) -> usize {
         geometry + parts * std::mem::size_of::<crate::MeshPart>()
+    }
+
+    #[test]
+    fn standalone_columns_keep_the_cut_face_against_an_unloaded_neighbour() {
+        let Some(pack) = pack() else { return };
+        let directory = temp_dir("column-cut");
+        let edge = zlib_record(&chunk_nbt(0, 0, &[([15, 0, 0], "minecraft:stone")]));
+        let path = write_region(
+            &directory,
+            (0, 0),
+            &[((0, 0), edge), ((1, 0), stone_chunk(1, 0))],
+        );
+        let mut session =
+            RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap();
+        session.set_requests(&[(0, 0, 0), (1, 0, 0)]);
+        for x in 0..2 {
+            let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+                panic!("missing column {x}");
+            };
+            assert_eq!(batch.info.triangle_count, 12);
+            let before = session.resident_bytes();
+            let bytes = session.geometry_bytes((x, 0, 0));
+            session.release(&[(x, 0, 0)]);
+            assert_eq!(before - session.resident_bytes(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
