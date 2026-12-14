@@ -156,8 +156,13 @@ impl<'a> RegionSession<'a> {
         })
     }
 
-    /// Keep solid cut faces when a neighbouring column is unloaded. Fluids
-    /// still join across cuts. Load and release vertical slices together.
+    /// Inclusive block layers in the central Anvil column band.
+    pub const COLUMN_LAYERS: (i32, i32) = (-64, 319);
+
+    /// One request at `(x, 0, z)` meshes all [`Self::COLUMN_LAYERS`] in one
+    /// batch. `chunk_size` controls only the horizontal footprint. Adjacent
+    /// Y coordinates select equally tall bands for extended worlds.
+    /// Solid cut faces stay closed while fluids join across column edges.
     pub fn open_columns(
         paths: &[PathBuf],
         pack: &'a ResourcePackSource,
@@ -170,6 +175,22 @@ impl<'a> RegionSession<'a> {
         Ok(session)
     }
 
+    fn mesh_bounds(&self, (x, y, z): ChunkCoord) -> ([i64; 3], [i64; 3]) {
+        let size = i64::from(self.chunk_size);
+        let (bottom, height) = if self.independent_columns {
+            let (low, high) = Self::COLUMN_LAYERS;
+            (i64::from(low), i64::from(high - low + 1))
+        } else {
+            (0, size)
+        };
+        let min = [
+            i64::from(x) * size,
+            bottom + i64::from(y) * height,
+            i64::from(z) * size,
+        ];
+        (min, [min[0] + size, min[1] + height, min[2] + size])
+    }
+
     /// Replaces the pending queue with `chunks` in the given order. Resident
     /// chunks are skipped; everything no longer wanted is cancelled.
     pub fn set_requests(&mut self, chunks: &[(i32, i32, i32)]) {
@@ -180,7 +201,7 @@ impl<'a> RegionSession<'a> {
             if self.mesh.contains_key(&chunk) || !self.queued.insert(chunk) {
                 continue;
             }
-            let (min, max) = mesh_bounds(chunk, self.chunk_size);
+            let (min, max) = self.mesh_bounds(chunk);
             for column in required_columns(min, max) {
                 *self.queued_columns.entry(column).or_insert(0) += 1;
             }
@@ -197,7 +218,7 @@ impl<'a> RegionSession<'a> {
             return Ok(RegionStep::Idle);
         };
         self.queued.remove(&coord);
-        let (mesh_min, mesh_max) = mesh_bounds(coord, self.chunk_size);
+        let (mesh_min, mesh_max) = self.mesh_bounds(coord);
         let required = required_columns(mesh_min, mesh_max);
         for column in &required {
             if let Some(count) = self.queued_columns.get_mut(column) {
@@ -377,7 +398,7 @@ impl<'a> RegionSession<'a> {
         }
         for coord in &removed {
             if self.queued.remove(coord) {
-                let (mesh_min, mesh_max) = mesh_bounds(*coord, self.chunk_size);
+                let (mesh_min, mesh_max) = self.mesh_bounds(*coord);
                 for column in required_columns(mesh_min, mesh_max) {
                     if let Some(count) = self.queued_columns.get_mut(&column) {
                         *count = count.saturating_sub(1);
@@ -740,12 +761,6 @@ fn record_notice(records: &mut RegionFiles, chunk: SourceChunk) -> Option<String
     } else {
         None
     }
-}
-
-fn mesh_bounds(coord: ChunkCoord, size: i32) -> ([i64; 3], [i64; 3]) {
-    let size = i64::from(size);
-    let min = [coord.0, coord.1, coord.2].map(|value| i64::from(value) * size);
-    (min, min.map(|value| value + size))
 }
 
 fn required_columns(min: [i64; 3], max: [i64; 3]) -> Vec<SourceChunk> {
