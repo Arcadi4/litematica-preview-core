@@ -666,27 +666,32 @@ fn gather<'a>(
             .ok_or("Block entity count exceeds i64.")?;
         let origin_x = i64::from(source.0) * 16;
         let origin_z = i64::from(source.1) * 16;
+        let overlap = |axis: usize, origin: i64| {
+            (context_min[axis] - origin).clamp(0, 16)..(context_max[axis] - origin).clamp(0, 16)
+        };
+        let xs = overlap(0, origin_x);
+        let zs = overlap(2, origin_z);
         for (&section_y, cells) in &decoded.sections {
             let base_y = i64::from(section_y) * 16;
-            if base_y + 16 <= context_min[1] || base_y >= context_max[1] {
-                continue;
-            }
-            for (cell, &index) in cells.iter().enumerate() {
-                if index == chunk::AIR_INDEX {
-                    continue;
-                }
-                let cell = cell as i64;
-                let position = BlockPosition::new(
-                    (origin_x + cell % 16) as i32,
-                    (base_y + cell / 256) as i32,
-                    (origin_z + (cell / 16) % 16) as i32,
-                );
-                let index = u32::from(index);
-                if inside(position, mesh_min, mesh_max) {
-                    blocks.push((position, index));
-                }
-                if inside(position, context_min, context_max) {
-                    context.push((position, index));
+            for y in overlap(1, base_y) {
+                for z in zs.clone() {
+                    let row = (y * 16 + z) * 16;
+                    for x in xs.clone() {
+                        let index = cells[(row + x) as usize];
+                        if index == chunk::AIR_INDEX {
+                            continue;
+                        }
+                        let position = BlockPosition::new(
+                            (origin_x + x) as i32,
+                            (base_y + y) as i32,
+                            (origin_z + z) as i32,
+                        );
+                        let index = u32::from(index);
+                        if inside(position, mesh_min, mesh_max) {
+                            blocks.push((position, index));
+                        }
+                        context.push((position, index));
+                    }
                 }
             }
         }
