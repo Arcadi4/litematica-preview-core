@@ -875,6 +875,37 @@ mod tests {
     }
 
     #[test]
+    fn one_column_step_and_release_cover_bedrock_through_build_height() {
+        let Some(pack) = pack() else { return };
+        let directory = temp_dir("column-height");
+        let path = write_region(&directory, (0, 0), &[((0, 0), stone_chunk(0, 0))]);
+        let mut session =
+            RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap();
+        session.load_columns(&[(0, 0)], &|| Ok(())).unwrap();
+        let decoded = session.loaded.get_mut(&(0, 0)).unwrap().as_mut().unwrap();
+        let stone = decoded.sections[&0][0];
+        for (section, cell) in [(-4, 0), (19, SECTION_CELLS - 1)] {
+            let mut cells = Box::new([chunk::AIR_INDEX; SECTION_CELLS]);
+            cells[cell] = stone;
+            decoded.sections.insert(section, cells);
+        }
+        let column = (0, 0, 0);
+        session.set_requests(&[column]);
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing column");
+        };
+        assert_eq!(batch.info.block_count, 3);
+        assert_eq!((batch.info.min[1], batch.info.max[1]), (-64.5, 319.5));
+        assert_eq!(session.layer_range(), Some((-64, 319)));
+        assert_eq!(session.pending(), 0);
+        session.release(&[column]);
+        assert_eq!(session.layer_range(), None);
+        assert_eq!(session.info().triangle_count, 0);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn standalone_columns_keep_the_cut_face_against_an_unloaded_neighbour() {
         let Some(pack) = pack() else { return };
         let directory = temp_dir("column-cut");
