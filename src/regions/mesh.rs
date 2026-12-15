@@ -18,23 +18,33 @@ pub(crate) struct MeshChunkView<'a> {
     pub plain: &'a [bool],
     pub blocks: &'a [(BlockPosition, u32)],
     pub context: &'a [(BlockPosition, &'a InputBlock)],
+    pub fluid_context: Option<&'a [(BlockPosition, &'a InputBlock)]>,
     pub entities: &'a [EntityInstance],
     pub bounds: BoundingBox,
     pub coord: (i32, i32, i32),
 }
 
-/// Per-palette-state greedy and liquid classification, one pass per state.
-pub(crate) fn atlas_only_and_wet(
+pub(crate) struct PaletteClasses {
+    pub(crate) atlas_only: Vec<bool>,
+    pub(crate) opaque: Vec<bool>,
+    pub(crate) wet: Vec<Wet>,
+}
+
+/// Per-palette-state greedy, halo and liquid classification, one pass per state.
+pub(crate) fn classify_palette(
     pack: &ResourcePackSource,
     palette: &[InputBlock],
-) -> Result<(Vec<bool>, Vec<Wet>), String> {
-    let atlas_only = crate::parallel::shard_map(
+) -> Result<PaletteClasses, String> {
+    let classes = crate::parallel::shard_map(
         palette,
         || ModelResolver::new(pack.pack()),
-        |resolver, block| builder::atlas_only(pack.pack(), resolver, block),
+        |resolver, block| builder::classify(pack.pack(), resolver, block),
     )?;
-    let wet = palette.iter().map(builder::wet).collect();
-    Ok((atlas_only, wet))
+    Ok(PaletteClasses {
+        atlas_only: classes.iter().map(|class| class.atlas_only).collect(),
+        opaque: classes.iter().map(|class| class.opaque).collect(),
+        wet: palette.iter().map(builder::wet).collect(),
+    })
 }
 
 /// Whether the palette state carries board text that the mesher strips.
@@ -63,6 +73,7 @@ pub(crate) fn mesh_chunk(
         plain: Some(view.plain),
         blocks: view.blocks,
         context: view.context,
+        fluid_context: view.fluid_context,
         entities: view.entities,
         bounds,
         alias_missing_refs: true,
@@ -90,7 +101,9 @@ mod tests {
         let atlas = PackAtlas::build_for_states(&pack, std::slice::from_ref(&state), 2_048)
             .expect("builtin stone atlas");
         let palette = vec![meshing::block_state_to_input_block(&state)];
-        let (atlas_only, wet) = atlas_only_and_wet(&pack, &palette).unwrap();
+        let PaletteClasses {
+            atlas_only, wet, ..
+        } = classify_palette(&pack, &palette).unwrap();
         let plain: Vec<bool> = palette.iter().map(is_plain).collect();
         let position = BlockPosition::new(0, 0, 0);
         let blocks = [(position, 0)];
@@ -107,6 +120,7 @@ mod tests {
                 plain: &plain,
                 blocks: &blocks,
                 context: &context,
+                fluid_context: None,
                 entities: &[],
                 bounds,
                 coord: (0, 0, 0),

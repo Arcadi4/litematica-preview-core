@@ -5,36 +5,87 @@ use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::mesher::{Mesh, element::MeshBuilder, face_culler::FaceCuller, liquid};
 use schematic_mesher::resolver::{ModelResolver, StateResolver};
 use schematic_mesher::{
-    BlockPosition, BoundingBox, InputBlock, MeshLayer, MeshOutput, MesherConfig, ResourcePack,
-    TextureAtlas,
+    BlockModel, BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MeshOutput,
+    MesherConfig, ResourcePack, TextureAtlas,
 };
 
 use super::EntityInstance;
 
-/// Greedy materials have no alpha-test layer. States that can emit a binary-alpha
-/// face remain in the atlas builder, while their opaque faces stay identical.
-/// Missing textures use the atlas sentinel rather than an empty greedy texture.
-///
+/// How one palette state enters the greedy, atlas and halo paths.
+pub(crate) struct Classification {
+    /// Greedy materials have no alpha-test layer, so binary-alpha faces stay in
+    /// the atlas builder; missing textures use the atlas sentinel instead.
+    pub(crate) atlas_only: bool,
+    /// `true` when the state is a full opaque cube that culls unlike neighbours.
+    pub(crate) opaque: bool,
+}
+
+fn transparent_group(block: &InputBlock) -> bool {
+    let id = block.block_id();
+    matches!(
+        id,
+        "water"
+            | "lava"
+            | "ice"
+            | "packed_ice"
+            | "blue_ice"
+            | "frosted_ice"
+            | "glass"
+            | "glass_pane"
+            | "slime_block"
+            | "honey_block"
+    ) || id.ends_with("_glass")
+        || id.ends_with("_glass_pane")
+        || id.ends_with("_leaves")
+}
+
+fn full_opaque_cube(model: &BlockModel) -> bool {
+    const EPSILON: f32 = 0.001;
+    if model.elements.len() != 1 {
+        return false;
+    }
+    let element = &model.elements[0];
+    if element.from.iter().any(|value| value.abs() > EPSILON)
+        || element
+            .to
+            .iter()
+            .any(|value| (value - 16.0).abs() > EPSILON)
+        || element.faces.len() != 6
+    {
+        return false;
+    }
+    Direction::ALL
+        .iter()
+        .all(|direction| element.faces.contains_key(direction))
+}
+
 /// `resolver` is shared by the caller across the whole palette, so each
 /// distinct model inheritance chain resolves and merges once for the build
 /// instead of once per palette state; the blockstate side is a lookup plus a
 /// property match, which is the same work `resolve_block` would do.
-pub(crate) fn atlas_only(
+pub(crate) fn classify(
     pack: &ResourcePack,
     resolver: &ModelResolver,
     block: &InputBlock,
-) -> bool {
+) -> Classification {
+    let atlas_only = true;
     let Ok(variants) = StateResolver::new(pack).resolve(block) else {
-        return true;
+        return Classification {
+            atlas_only,
+            opaque: false,
+        };
     };
     let Ok(models) = variants
         .iter()
         .map(|variant| resolver.resolve(&variant.model))
         .collect::<Result<Vec<_>, _>>()
     else {
-        return true;
+        return Classification {
+            atlas_only,
+            opaque: false,
+        };
     };
-    models.iter().any(|model| {
+    let atlas_only = models.iter().any(|model| {
         let textures = resolver.resolve_textures(model);
         model.elements.iter().any(|element| {
             element.faces.values().any(|face| {
@@ -48,7 +99,18 @@ pub(crate) fn atlas_only(
                     .is_none_or(|texture| texture.has_transparency() && !texture.has_translucency())
             })
         })
-    })
+    });
+    let opaque =
+        !transparent_group(block) && !models.is_empty() && models.iter().all(full_opaque_cube);
+    Classification { atlas_only, opaque }
+}
+
+pub(crate) fn atlas_only(
+    pack: &ResourcePack,
+    resolver: &ModelResolver,
+    block: &InputBlock,
+) -> bool {
+    classify(pack, resolver, block).atlas_only
 }
 
 /// How a palette state meets water.
@@ -93,6 +155,8 @@ pub(crate) struct MeshParams<'a> {
     pub(crate) wet: &'a [Wet],
     pub(crate) blocks: &'a [(BlockPosition, u32)],
     pub(crate) context: &'a [(BlockPosition, &'a InputBlock)],
+    /// Complete halo for fluid culling when `context` omits opaque column cuts.
+    pub(crate) fluid_context: Option<&'a [(BlockPosition, &'a InputBlock)]>,
     pub(crate) entities: &'a [EntityInstance],
     pub(crate) bounds: BoundingBox,
     /// Point refs the shared atlas cannot know about at the missing tile
@@ -114,25 +178,43 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         wet,
         blocks,
         context,
+        fluid_context,
         entities,
         bounds,
         alias_missing_refs,
         font,
     } = params;
     // All halo entries participate in neighbor queries; only `blocks` are emitted.
+    let has_fluids = blocks
+        .iter()
+        .any(|&(_, state)| !matches!(wet[state as usize], Wet::Dry));
+    let liquid_context = if has_fluids {
+        fluid_context.unwrap_or(context)
+    } else {
+        context
+    };
     if config.cull_hidden_faces {
         validate_culler_grid(context)?;
+        if fluids_need_context(fluid_context, has_fluids) {
+            validate_culler_grid(liquid_context)?;
+        }
     }
     let culler = config
         .cull_hidden_faces
         .then(|| FaceCuller::new(pack, context));
-    let liquids: FxHashMap<_, _> = context
-        .iter()
-        .copied()
-        .filter(|(_, block)| {
-            liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
-        })
-        .collect();
+    let fluid_culler = fluids_need_context(fluid_context, has_fluids)
+        .then(|| FaceCuller::new(pack, liquid_context));
+    let liquids: FxHashMap<_, _> = if has_fluids {
+        liquid_context
+            .iter()
+            .copied()
+            .filter(|(_, block)| {
+                liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
+            })
+            .collect()
+    } else {
+        FxHashMap::default()
+    };
     let liquid_map = (!liquids.is_empty()).then_some(&liquids);
     let mut output = MeshOutput {
         opaque: MeshLayer::new(),
@@ -184,15 +266,18 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         } else {
             &atlas_config
         };
-        let mut builder = MeshBuilder::new(pack, active_config, culler.as_ref(), liquid_map, None);
+        let pass_culler = if pass == Pass::Fluids {
+            fluid_culler.as_ref().or(culler.as_ref())
+        } else {
+            culler.as_ref()
+        };
+        let mut builder = MeshBuilder::new(pack, active_config, pass_culler, liquid_map, None);
         for &(position, state) in blocks {
             if !wanted(state) {
                 continue;
             }
             if config.cull_occluded_blocks
-                && culler
-                    .as_ref()
-                    .is_some_and(|c| c.is_fully_occluded(position))
+                && pass_culler.is_some_and(|c| c.is_fully_occluded(position))
             {
                 continue;
             }
@@ -304,6 +389,13 @@ pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
         tighten_layer(&mut material.transparent);
     }
     Ok(output)
+}
+
+fn fluids_need_context(
+    fluid_context: Option<&[(BlockPosition, &InputBlock)]>,
+    has_fluids: bool,
+) -> bool {
+    fluid_context.is_some() && has_fluids
 }
 
 /// Reject padded culler bounds, dimensions, and address space that cannot be
