@@ -202,6 +202,54 @@ fn liquid_diagonal_above_and_transparency_match_whole_geometry() {
 }
 
 #[test]
+fn host_cut_groups_match_in_column_transparent_culling() {
+    let pack = test_pack();
+    let config = MeshConfig::new().with_greedy_meshing(false);
+    let names = [
+        "ice",
+        "packed_ice",
+        "blue_ice",
+        "frosted_ice",
+        "glass",
+        "white_stained_glass",
+        "tinted_glass",
+        "slime_block",
+        "honey_block",
+    ];
+    let group =
+        |name: &str| super::builder::host_cut_group(&InputBlock::new(format!("minecraft:{name}")));
+    for &left in &names {
+        for &right in &names {
+            let schematic = schematic(&[(0, 0, 0, left), (1, 0, 0, right)]);
+            let mesh = schematic.to_mesh(&pack, &config).unwrap();
+            let internal_faces = parts(&mesh)
+                .filter(|(_, _, alpha)| *alpha == 2)
+                .flat_map(|(layer, _, _)| {
+                    layer
+                        .indices
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .filter(move |indices| {
+                            indices.iter().all(|&index| {
+                                (layer.positions[index as usize][0] - 0.5).abs() < 1e-6
+                            })
+                        })
+                })
+                .count();
+            let culled = group(left) == group(right);
+            assert_eq!(
+                internal_faces == 0,
+                culled,
+                "{left} vs {right}: host group {:?} vs {:?}",
+                group(left),
+                group(right)
+            );
+        }
+    }
+}
+
+#[test]
 fn dynamic_particles_entities_and_position_keys_keep_one_atlas_layout() {
     let pack = test_pack();
     let mut schematic = schematic(&[
