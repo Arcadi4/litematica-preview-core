@@ -5,8 +5,8 @@ use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::mesher::{Mesh, element::MeshBuilder, face_culler::FaceCuller, liquid};
 use schematic_mesher::resolver::{ModelResolver, StateResolver};
 use schematic_mesher::{
-    BlockPosition, BoundingBox, InputBlock, MeshLayer, MeshOutput, MesherConfig, ResourcePack,
-    TextureAtlas,
+    BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MeshOutput, MesherConfig,
+    ResourcePack, TextureAtlas,
 };
 
 use super::EntityInstance;
@@ -258,6 +258,20 @@ fn build(
         };
         if column_cuts {
             transparent_layers.extend(split_transparent(transparent, groups, &bounds));
+            if pass == Pass::Fluids {
+                let cut = fluid_cut_layer(&FluidCutInput {
+                    blocks,
+                    palette,
+                    wet,
+                    source_water: &source_water,
+                    liquids: &liquids,
+                    culler: culler.as_ref(),
+                    atlas: &output.atlas,
+                    config,
+                    bounds: &bounds,
+                });
+                transparent_layers.extend(split_transparent(cut, &fluid_groups, &bounds));
+            }
         } else {
             append_layer(&mut output.transparent, transparent)?;
         }
@@ -420,8 +434,10 @@ fn fluid_cut_group(block: &InputBlock) -> CutGroup {
     }
 }
 
-/// Mirrors schematic-mesher's same-type face culling classes.
-fn host_cut_group(block: &InputBlock) -> CutGroup {
+/// Mirrors schematic-mesher's same-type face culling classes for blended
+/// blocks. Leaves and panes stay in the cutout path, so they cannot reach a
+/// cut part.
+pub(super) fn host_cut_group(block: &InputBlock) -> CutGroup {
     let id = block.block_id();
     if id == "glass" || id.ends_with("_glass") {
         if id.contains("stained") {
@@ -431,12 +447,6 @@ fn host_cut_group(block: &InputBlock) -> CutGroup {
             return CutGroup::TintedGlass;
         }
         return CutGroup::Glass;
-    }
-    if id == "glass_pane" || id.ends_with("_glass_pane") {
-        if id.contains("stained") {
-            return CutGroup::StainedGlassPane;
-        }
-        return CutGroup::GlassPane;
     }
     if id == "ice" {
         return CutGroup::Ice;
@@ -450,9 +460,6 @@ fn host_cut_group(block: &InputBlock) -> CutGroup {
     if id == "frosted_ice" {
         return CutGroup::FrostedIce;
     }
-    if id.ends_with("_leaves") {
-        return CutGroup::Leaves;
-    }
     if id == "slime_block" {
         return CutGroup::SlimeBlock;
     }
@@ -460,6 +467,185 @@ fn host_cut_group(block: &InputBlock) -> CutGroup {
         return CutGroup::HoneyBlock;
     }
     CutGroup::None
+}
+
+struct FluidCutInput<'a, 'c> {
+    blocks: &'a [(BlockPosition, u32)],
+    palette: &'a [InputBlock],
+    wet: &'a [Wet],
+    source_water: &'a InputBlock,
+    liquids: &'a FxHashMap<BlockPosition, &'a InputBlock>,
+    culler: Option<&'c FaceCuller<'c>>,
+    atlas: &'a TextureAtlas,
+    config: &'a MesherConfig,
+    bounds: &'a BoundingBox,
+}
+
+fn fluid_cut_layer(input: &FluidCutInput<'_, '_>) -> MeshLayer {
+    let min_x = input.bounds.min[0].round() as i32;
+    let max_x = input.bounds.max[0].round() as i32 - 1;
+    let min_z = input.bounds.min[2].round() as i32;
+    let max_z = input.bounds.max[2].round() as i32 - 1;
+    let mut layer = MeshLayer::new();
+    for &(position, state) in input.blocks {
+        let block = match &input.wet[state as usize] {
+            Wet::Dry => continue,
+            Wet::Waterlogged(_) => input.source_water,
+            Wet::Fluid => &input.palette[state as usize],
+        };
+        let Some(fluid) = liquid::FluidState::from_block(block) else {
+            continue;
+        };
+        let mut cut_sides = [CutSide::None; 4];
+        let mut cut_count = 0;
+        for (on_boundary, side) in [
+            (position.x == min_x, CutSide::NegX),
+            (position.x == max_x, CutSide::PosX),
+            (position.z == min_z, CutSide::NegZ),
+            (position.z == max_z, CutSide::PosZ),
+        ] {
+            if !on_boundary {
+                continue;
+            }
+            let neighbor = match side {
+                CutSide::NegX => BlockPosition::new(position.x - 1, position.y, position.z),
+                CutSide::PosX => BlockPosition::new(position.x + 1, position.y, position.z),
+                CutSide::NegZ => BlockPosition::new(position.x, position.y, position.z - 1),
+                CutSide::PosZ => BlockPosition::new(position.x, position.y, position.z + 1),
+                CutSide::None => continue,
+            };
+            let same_fluid = input.liquids.get(&neighbor).is_some_and(|neighbor| {
+                liquid::FluidState::from_block(neighbor)
+                    .is_some_and(|neighbor| neighbor.fluid_type == fluid.fluid_type)
+                    || (fluid.fluid_type == liquid::FluidType::Water
+                        && liquid::is_waterlogged(neighbor))
+            });
+            let opaque = input
+                .culler
+                .is_some_and(|culler| culler.is_fully_opaque_at(neighbor));
+            if same_fluid || opaque {
+                cut_sides[cut_count] = side;
+                cut_count += 1;
+            }
+        }
+        if cut_count == 0 {
+            continue;
+        }
+        let heights = liquid::corner_heights(position, &fluid, input.liquids);
+        let base_color = match fluid.fluid_type {
+            liquid::FluidType::Water => {
+                let mut color = input.config.tint_provider.colors().water;
+                color[3] = 0.8;
+                color
+            }
+            liquid::FluidType::Lava => [1.0, 1.0, 1.0, 1.0],
+        };
+        let Some(region) = input
+            .atlas
+            .get_region(fluid.flow_texture())
+            .or_else(|| super::atlas::missing_region(input.atlas))
+        else {
+            continue;
+        };
+        for &side in &cut_sides[..cut_count] {
+            push_fluid_side(&mut layer, position, heights, base_color, side, region);
+        }
+    }
+    layer
+}
+
+fn push_fluid_side(
+    layer: &mut MeshLayer,
+    position: BlockPosition,
+    heights: [f32; 4],
+    base_color: [f32; 4],
+    side: CutSide,
+    region: &schematic_mesher::atlas::AtlasRegion,
+) {
+    let x = position.x as f32 - 0.5;
+    let y = position.y as f32 - 0.5;
+    let z = position.z as f32 - 0.5;
+    let eps = 0.001;
+    let [h_nw, h_ne, h_se, h_sw] = heights;
+    let (bl, br, h_left, h_right, normal, direction) = match side {
+        CutSide::NegX => (
+            [x + eps, y, z],
+            [x + eps, y, z + 1.0],
+            h_nw,
+            h_sw,
+            [-1.0, 0.0, 0.0],
+            Direction::West,
+        ),
+        CutSide::PosX => (
+            [x + 1.0 - eps, y, z + 1.0],
+            [x + 1.0 - eps, y, z],
+            h_se,
+            h_ne,
+            [1.0, 0.0, 0.0],
+            Direction::East,
+        ),
+        CutSide::NegZ => (
+            [x + 1.0, y, z + eps],
+            [x, y, z + eps],
+            h_ne,
+            h_nw,
+            [0.0, 0.0, -1.0],
+            Direction::North,
+        ),
+        CutSide::PosZ => (
+            [x, y, z + 1.0 - eps],
+            [x + 1.0, y, z + 1.0 - eps],
+            h_sw,
+            h_se,
+            [0.0, 0.0, 1.0],
+            Direction::South,
+        ),
+        CutSide::None => return,
+    };
+    let shade = liquid::direction_shade(direction);
+    let color = [
+        base_color[0] * shade,
+        base_color[1] * shade,
+        base_color[2] * shade,
+        base_color[3],
+    ];
+    let tl = [bl[0], y + h_left, bl[2]];
+    let tr = [br[0], y + h_right, br[2]];
+    let quad_uv = |u: f32, v: f32| region.transform_uv(u, v);
+    let front_uvs = [
+        quad_uv(0.0, 1.0 - h_left),
+        quad_uv(1.0, 1.0 - h_right),
+        quad_uv(1.0, 1.0),
+        quad_uv(0.0, 1.0),
+    ];
+    push_fluid_quad(layer, [tl, tr, br, bl], [normal; 4], front_uvs, color);
+    let back_uvs = [
+        quad_uv(1.0, 1.0 - h_right),
+        quad_uv(0.0, 1.0 - h_left),
+        quad_uv(0.0, 1.0),
+        quad_uv(1.0, 1.0),
+    ];
+    let back_normal = [-normal[0], -normal[1], -normal[2]];
+    push_fluid_quad(layer, [tr, tl, bl, br], [back_normal; 4], back_uvs, color);
+}
+
+fn push_fluid_quad(
+    layer: &mut MeshLayer,
+    positions: [[f32; 3]; 4],
+    normals: [[f32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    color: [f32; 4],
+) {
+    let base = layer.positions.len() as u32;
+    for corner in 0..4 {
+        layer.positions.push(positions[corner]);
+        layer.normals.push(normals[corner]);
+        layer.uvs.push(uvs[corner]);
+        layer.colors.push(color);
+    }
+    for index in [0u32, 3, 2, 0, 2, 1] {
+        layer.indices.push(base + index);
+    }
 }
 
 fn split_transparent(
@@ -607,16 +793,13 @@ fn quad_cut_side(layer: &MeshLayer, quad: usize, bounds: &BoundingBox) -> CutSid
     const EPSILON: f32 = 0.01;
     let base = quad * 4;
     let planes = [
-        (CutSide::NegX, 0, bounds.min[0] - 0.5, -1.0),
-        (CutSide::PosX, 0, bounds.max[0] - 0.5, 1.0),
-        (CutSide::NegZ, 2, bounds.min[2] - 0.5, -1.0),
-        (CutSide::PosZ, 2, bounds.max[2] - 0.5, 1.0),
+        (CutSide::NegX, 0, bounds.min[0] - 0.5),
+        (CutSide::PosX, 0, bounds.max[0] - 0.5),
+        (CutSide::NegZ, 2, bounds.min[2] - 0.5),
+        (CutSide::PosZ, 2, bounds.max[2] - 0.5),
     ];
-    for (side, axis, plane, sign) in planes {
-        let on_plane = (0..4).all(|i| {
-            (layer.positions[base + i][axis] - plane).abs() <= EPSILON
-                && layer.normals[base + i][axis] * sign > 0.5
-        });
+    for (side, axis, plane) in planes {
+        let on_plane = (0..4).all(|i| (layer.positions[base + i][axis] - plane).abs() <= EPSILON);
         if on_plane {
             return side;
         }

@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn neighbouring_water_has_no_internal_wall_at_a_column_cut() {
+    fn neighbouring_water_columns_tag_their_shared_cut_walls() {
         let Some(pack) = pack() else { return };
         let directory = temp_dir("water-cut");
         let water = "minecraft:water";
@@ -954,14 +954,31 @@ mod tests {
             RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
                 .unwrap();
         session.set_requests(&[(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
-        let [left, right, isolated] = std::array::from_fn(|_| {
+        let mut batches = Vec::new();
+        for _ in 0..3 {
             let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
                 panic!("missing water");
             };
-            batch.info.triangle_count
-        });
-        assert_eq!(left, right);
-        assert!(left < isolated, "{left} vs {isolated}");
+            batches.push(batch);
+        }
+        let tagged = |batch: &crate::MeshBatch, side: crate::CutSide| {
+            batch.parts.iter().any(|part| {
+                part.cut_side == side
+                    && part.cut_group == crate::CutGroup::Water
+                    && part.alpha_mode == 2
+                    && part.vertex_count > 0
+            })
+        };
+        assert!(tagged(&batches[0], crate::CutSide::PosX));
+        assert!(tagged(&batches[1], crate::CutSide::NegX));
+        assert_eq!(
+            batches[0].info.triangle_count,
+            batches[1].info.triangle_count
+        );
+        assert_eq!(
+            batches[0].info.triangle_count,
+            batches[2].info.triangle_count
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -1069,6 +1086,43 @@ mod tests {
             assert_eq!(part.vertex_count % 4, 0);
             assert_eq!(part.index_count, part.vertex_count / 4 * 6);
         }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn water_wall_against_water_neighbour_keeps_a_tagged_cut() {
+        let Some(pack) = pack() else { return };
+        let directory = temp_dir("water-water-cut");
+        let water = "minecraft:water";
+        let path = write_region(
+            &directory,
+            (0, 0),
+            &[
+                (
+                    (0, 0),
+                    zlib_record(&chunk_nbt(0, 0, &[([15, 0, 2], water)])),
+                ),
+                ((1, 0), zlib_record(&chunk_nbt(1, 0, &[([0, 0, 2], water)]))),
+            ],
+        );
+        let mut session =
+            RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap();
+        session.set_requests(&[(0, 0, 0)]);
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing water column");
+        };
+        let cut: Vec<_> = batch
+            .parts
+            .iter()
+            .filter(|part| {
+                part.cut_side == crate::CutSide::PosX && part.cut_group == crate::CutGroup::Water
+            })
+            .collect();
+        assert_eq!(cut.len(), 1, "one water cut part on +X");
+        assert_eq!(cut[0].alpha_mode, 2);
+        assert_eq!(cut[0].vertex_count, 8, "front and back side quads");
+        assert_eq!(cut[0].index_count, 12);
         let _ = std::fs::remove_dir_all(directory);
     }
 

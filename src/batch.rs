@@ -34,15 +34,12 @@ pub enum CutGroup {
     Glass = 3,
     StainedGlass = 4,
     TintedGlass = 5,
-    GlassPane = 6,
-    StainedGlassPane = 7,
-    Ice = 8,
-    PackedIce = 9,
-    BlueIce = 10,
-    FrostedIce = 11,
-    Leaves = 12,
-    SlimeBlock = 13,
-    HoneyBlock = 14,
+    Ice = 6,
+    PackedIce = 7,
+    BlueIce = 8,
+    FrostedIce = 9,
+    SlimeBlock = 10,
+    HoneyBlock = 11,
 }
 
 /// A draw into a batch's packed geometry. Offsets are measured in bytes.
