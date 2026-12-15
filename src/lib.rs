@@ -17,7 +17,7 @@ mod regions;
 mod sign_text;
 mod stream;
 use batch::BatchPacker;
-pub use batch::{MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
+pub use batch::{CutGroup, CutSide, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
 pub use decode::{DecodeFailure, decode};
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionStep};
 pub use stream::MeshStream;

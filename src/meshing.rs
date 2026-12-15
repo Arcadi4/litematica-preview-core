@@ -1070,7 +1070,6 @@ impl<'a> ChunkMeshes<'a> {
             wet: &self.wet,
             blocks: &blocks,
             context: &context,
-            fluid_context: None,
             entities,
             bounds,
             alias_missing_refs: false,

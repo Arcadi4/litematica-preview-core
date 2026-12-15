@@ -79,7 +79,6 @@ pub struct RegionSession<'a> {
     atlas_texture: Option<Texture>,
     packer: BatchPacker,
     atlas_only: Vec<bool>,
-    opaque: Vec<bool>,
     wet: Vec<crate::meshing::builder::Wet>,
     plain: Vec<bool>,
     block_count: i64,
@@ -146,7 +145,6 @@ impl<'a> RegionSession<'a> {
             atlas_texture,
             packer,
             atlas_only: Vec::new(),
-            opaque: Vec::new(),
             wet: Vec::new(),
             plain: Vec::new(),
             block_count: 0,
@@ -268,7 +266,6 @@ impl<'a> RegionSession<'a> {
                 !self.independent_columns
                     || ((mesh_min[0]..mesh_max[0]).contains(&i64::from(p.x))
                         && (mesh_min[2]..mesh_max[2]).contains(&i64::from(p.z)))
-                    || !matches!(self.opaque.get(index as usize), Some(true))
                     || !matches!(
                         self.wet.get(index as usize),
                         Some(crate::meshing::builder::Wet::Dry)
@@ -282,30 +279,6 @@ impl<'a> RegionSession<'a> {
                     .ok_or_else(|| "A source chunk has an invalid palette index.".to_string())
             })
             .collect::<Result<_, _>>()?;
-        let has_fluids = blocks.iter().any(|&(_, index)| {
-            !matches!(
-                self.wet.get(index as usize),
-                Some(crate::meshing::builder::Wet::Dry) | None
-            )
-        });
-        let fluid_context = if self.independent_columns && has_fluids {
-            Some(
-                context
-                    .iter()
-                    .map(|&(position, index)| {
-                        self.palette
-                            .blocks
-                            .get(index as usize)
-                            .map(|block| (position, block))
-                            .ok_or_else(|| {
-                                "A source chunk has an invalid palette index.".to_string()
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-        } else {
-            None
-        };
 
         let bounds = BoundingBox::new(
             mesh_min.map(|value| value as f32),
@@ -318,10 +291,10 @@ impl<'a> RegionSession<'a> {
             plain: &self.plain,
             blocks: &blocks,
             context: &context_blocks,
-            fluid_context: fluid_context.as_deref(),
             entities: &entities,
             bounds,
             coord,
+            column_cuts: self.independent_columns,
         };
         let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
 
@@ -345,7 +318,7 @@ impl<'a> RegionSession<'a> {
             }
         };
         current()?;
-        if crate::parts(&mesh).next().is_none() {
+        if mesh.is_empty() {
             self.store_empty(coord, blocks.len() as i64, block_entities, layers);
             return Ok(RegionStep::Empty(coord));
         }
@@ -359,7 +332,7 @@ impl<'a> RegionSession<'a> {
             .checked_add(block_entities)
             .ok_or("Block entity count exceeds i64.")?;
         self.packer.set_source_counts(next_blocks, next_entities);
-        let batch = match self.packer.pack(mesh) {
+        let batch = match self.packer.pack_columns(mesh) {
             Ok(batch) => batch,
             Err(error) => {
                 self.warnings.push(format!(
@@ -567,18 +540,16 @@ impl<'a> RegionSession<'a> {
             return;
         }
         let added = self.palette.blocks.len() - known;
-        match mesh::classify_palette(self.pack, &self.palette.blocks[known..]) {
-            Ok(classes) => {
-                self.atlas_only.extend(classes.atlas_only);
-                self.opaque.extend(classes.opaque);
-                self.wet.extend(classes.wet);
+        match mesh::atlas_only_and_wet(self.pack, &self.palette.blocks[known..]) {
+            Ok((atlas_only, wet)) => {
+                self.atlas_only.extend(atlas_only);
+                self.wet.extend(wet);
             }
             Err(error) => {
                 self.warnings.push(format!(
                     "New region block states could not be classified: {error}"
                 ));
                 self.atlas_only.extend(std::iter::repeat_n(true, added));
-                self.opaque.extend(std::iter::repeat_n(false, added));
                 self.wet
                     .extend((0..added).map(|_| crate::meshing::builder::Wet::Dry));
             }
@@ -995,82 +966,110 @@ mod tests {
     }
 
     #[test]
-    fn neighbouring_translucent_blocks_join_across_a_column_cut() {
+    fn translucent_column_cuts_keep_one_tagged_quad_per_cell() {
         let Some(pack) = pack() else { return };
-        for (label, block) in [
-            ("glass-cut", "minecraft:white_stained_glass"),
-            ("packed-ice-cut", "minecraft:packed_ice"),
-        ] {
-            let directory = temp_dir(label);
-            let path = write_region(
-                &directory,
-                (0, 0),
-                &[
-                    (
-                        (0, 0),
-                        zlib_record(&chunk_nbt(0, 0, &[([15, 0, 0], block)])),
-                    ),
-                    ((1, 0), zlib_record(&chunk_nbt(1, 0, &[([0, 0, 0], block)]))),
-                    ((2, 0), zlib_record(&chunk_nbt(2, 0, &[([0, 0, 0], block)]))),
-                ],
-            );
-            let mut session =
-                RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
-                    .unwrap();
-            session.set_requests(&[(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
-            let [left, right, isolated] = std::array::from_fn(|_| {
-                let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
-                    panic!("missing {block}");
-                };
-                batch.info.triangle_count
-            });
-            assert_eq!(left, right);
-            assert!(left < isolated, "{block}: {left} vs {isolated}");
-            let _ = std::fs::remove_dir_all(directory);
+        let directory = temp_dir("translucent-cut-tags");
+        let glass = "minecraft:white_stained_glass";
+        let cells = [
+            ([15, 0, 2], glass),
+            ([15, 0, 3], glass),
+            ([15, 0, 4], glass),
+            ([15, 0, 5], glass),
+        ];
+        let path = write_region(
+            &directory,
+            (0, 0),
+            &[
+                ((0, 0), zlib_record(&chunk_nbt(0, 0, &cells))),
+                (
+                    (1, 0),
+                    zlib_record(&chunk_nbt(
+                        1,
+                        0,
+                        &[
+                            ([0, 0, 2], glass),
+                            ([0, 0, 3], glass),
+                            ([0, 0, 4], glass),
+                            ([0, 0, 5], glass),
+                        ],
+                    )),
+                ),
+            ],
+        );
+        let mut session =
+            RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap();
+        session.set_requests(&[(0, 0, 0)]);
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing glass column");
+        };
+        let cut: Vec<_> = batch
+            .parts
+            .iter()
+            .filter(|part| {
+                part.cut_side == crate::CutSide::PosX
+                    && part.cut_group == crate::CutGroup::StainedGlass
+            })
+            .collect();
+        assert!(!cut.is_empty());
+        assert!(cut.iter().all(|part| part.alpha_mode == 2));
+        assert_eq!(cut.iter().map(|part| part.vertex_count).sum::<u32>(), 16);
+        assert_eq!(cut.iter().map(|part| part.index_count).sum::<u32>(), 24);
+        for part in &batch.parts {
+            if part.cut_side != crate::CutSide::None {
+                assert_eq!(part.vertex_count % 4, 0);
+                assert_eq!(part.index_count, part.vertex_count / 4 * 6);
+            }
         }
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
-    fn water_culls_against_a_solid_neighbour_across_a_column_cut() {
+    fn water_column_cut_against_solid_keeps_its_water_group() {
         let Some(pack) = pack() else { return };
-        let directory = temp_dir("water-solid-cut");
-        let water = "minecraft:water";
-        let stone = "minecraft:stone";
-        let split = write_region(
+        let directory = temp_dir("water-cut-group");
+        let path = write_region(
             &directory,
             (0, 0),
             &[
                 (
                     (0, 0),
-                    zlib_record(&chunk_nbt(0, 0, &[([15, 0, 0], water)])),
+                    zlib_record(&chunk_nbt(0, 0, &[([15, 0, 2], "minecraft:water")])),
                 ),
-                ((1, 0), zlib_record(&chunk_nbt(1, 0, &[([0, 0, 0], stone)]))),
+                (
+                    (1, 0),
+                    zlib_record(&chunk_nbt(
+                        1,
+                        0,
+                        &[
+                            ([0, 0, 2], "minecraft:stone"),
+                            ([0, 1, 2], "minecraft:stone"),
+                        ],
+                    )),
+                ),
             ],
         );
-        let isolated_dir = temp_dir("water-solid-cut-isolated");
-        let isolated = write_region(
-            &isolated_dir,
-            (0, 0),
-            &[(
-                (0, 0),
-                zlib_record(&chunk_nbt(0, 0, &[([15, 0, 0], water)])),
-            )],
-        );
-        let triangles = |path: PathBuf| {
-            let mut session =
-                RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
-                    .unwrap();
-            session.set_requests(&[(0, 0, 0)]);
-            let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
-                panic!("missing water");
-            };
-            batch.info.triangle_count
+        let mut session =
+            RegionSession::open_columns(&[path], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap();
+        session.set_requests(&[(0, 0, 0)]);
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing water column");
         };
-        let split = triangles(split);
-        let isolated = triangles(isolated);
-        assert!(split < isolated, "{split} vs {isolated}");
+        let cut: Vec<_> = batch
+            .parts
+            .iter()
+            .filter(|part| {
+                part.cut_side == crate::CutSide::PosX && part.cut_group == crate::CutGroup::Water
+            })
+            .collect();
+        assert!(!cut.is_empty());
+        assert!(cut.iter().all(|part| part.alpha_mode == 2));
+        for part in &cut {
+            assert_eq!(part.vertex_count % 4, 0);
+            assert_eq!(part.index_count, part.vertex_count / 4 * 6);
+        }
         let _ = std::fs::remove_dir_all(directory);
-        let _ = std::fs::remove_dir_all(isolated_dir);
     }
 
     #[test]

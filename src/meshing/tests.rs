@@ -772,7 +772,6 @@ fn generated_texture_cannot_repack_an_already_shared_atlas() {
         wet: &[builder::wet(&palette[0])],
         blocks: &[(position, 0)],
         context: &[(position, &palette[0])],
-        fluid_context: None,
         entities: &[],
         bounds: BoundingBox::new([0.0; 3], [1.0; 3]),
         alias_missing_refs: false,
