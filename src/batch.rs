@@ -21,14 +21,13 @@ pub enum CutSide {
     PosZ,
 }
 
-/// Same-type culling class for a translucent or fluid cut face. Parts in the
+/// Same-type culling class for a blended cut face. Parts in the
 /// same group meet without a visible face only while both columns are resident.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CutGroup {
     #[default]
     None,
     Water,
-    Lava,
     Glass,
     StainedGlass,
     TintedGlass,
@@ -54,7 +53,7 @@ pub struct MeshPart {
     pub texture_index: u32,
     /// Column boundary owned by this blend part; `None` for normal geometry.
     /// Cut parts are independent four-vertex quads, each covering one
-    /// boundary cell. A fluid cell has two: its front and its back face.
+    /// boundary cell. A water cell has two: its front and its back face.
     pub cut_side: CutSide,
     pub cut_group: CutGroup,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,

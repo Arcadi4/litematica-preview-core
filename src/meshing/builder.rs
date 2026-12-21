@@ -578,7 +578,8 @@ impl<'s> ColumnCuts<'s> {
             let block = &palette[state as usize];
             let (dry, fluid) = match &wet[state as usize] {
                 Wet::Dry => (host_cut_group(block), CutGroup::None),
-                Wet::Fluid => (CutGroup::None, fluid_cut_group(block)),
+                Wet::Fluid if block.block_id() == "water" => (CutGroup::None, CutGroup::Water),
+                Wet::Fluid => continue,
                 Wet::Waterlogged(_) => (host_cut_group(block), CutGroup::Water),
             };
             if dry != CutGroup::None {
@@ -621,6 +622,9 @@ impl<'s> ColumnCuts<'s> {
         greedy_transparent: &mut Vec<Vec<TaggedLayer>>,
     ) -> Result<(), String> {
         cut.retain(|quad| self.column.side(quad) != CutSide::None, false);
+        if pass == Pass::Fluids {
+            self.restore_fluid_walls(passes, &output.atlas, &mut cut);
+        }
         append_layer(&mut output.opaque, cut.opaque)?;
         append_layer(&mut output.cutout, cut.cutout)?;
         let groups = if pass == Pass::Fluids {
@@ -629,10 +633,6 @@ impl<'s> ColumnCuts<'s> {
             &self.dry_groups
         };
         transparent_layers.extend(self.split(cut.transparent, groups));
-        if pass == Pass::Fluids {
-            let walls = self.fluid_walls(passes, &output.atlas);
-            transparent_layers.extend(self.split(walls, &self.fluid_groups));
-        }
         for mut material in cut.materials {
             let layers = self.split(std::mem::take(&mut material.transparent), groups);
             match output
@@ -718,10 +718,9 @@ impl<'s> ColumnCuts<'s> {
 
     /// Restores the fluid sides the mesher culled against the same fluid
     /// beyond a cut, so a column can draw them while its neighbour is absent.
-    fn fluid_walls(&self, passes: &Passes<'_>, atlas: &TextureAtlas) -> MeshLayer {
-        let mut layer = MeshLayer::new();
+    fn restore_fluid_walls(&self, passes: &Passes<'_>, atlas: &TextureAtlas, cut: &mut PassOutput) {
         let Some(liquids) = passes.liquids else {
-            return layer;
+            return;
         };
         let Column { min, max } = self.column;
         for &(position, state) in &self.ring {
@@ -773,13 +772,13 @@ impl<'s> ColumnCuts<'s> {
                 continue;
             }
             let heights = liquid::corner_heights(position, &fluid, liquids);
-            let base_color = match fluid.fluid_type {
+            let (layer, base_color) = match fluid.fluid_type {
                 liquid::FluidType::Water => {
                     let mut color = passes.config.tint_provider.colors().water;
                     color[3] = 0.8;
-                    color
+                    (&mut cut.transparent, color)
                 }
-                liquid::FluidType::Lava => [1.0, 1.0, 1.0, 1.0],
+                liquid::FluidType::Lava => (&mut cut.opaque, [1.0; 4]),
             };
             let Some(region) = atlas
                 .get_region(fluid.flow_texture())
@@ -788,17 +787,9 @@ impl<'s> ColumnCuts<'s> {
                 continue;
             };
             for &side in &cut_sides[..cut_count] {
-                push_fluid_side(&mut layer, position, heights, base_color, side, region);
+                push_fluid_side(layer, position, heights, base_color, side, region);
             }
         }
-        layer
-    }
-}
-fn fluid_cut_group(block: &InputBlock) -> CutGroup {
-    match block.block_id() {
-        "water" => CutGroup::Water,
-        "lava" => CutGroup::Lava,
-        _ => CutGroup::None,
     }
 }
 
