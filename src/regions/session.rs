@@ -332,7 +332,7 @@ impl<'a> RegionSession<'a> {
             .checked_add(block_entities)
             .ok_or("Block entity count exceeds i64.")?;
         self.packer.set_source_counts(next_blocks, next_entities);
-        let batch = match self.packer.pack_columns(mesh) {
+        let batch = match self.packer.pack_prepared(mesh) {
             Ok(batch) => batch,
             Err(error) => {
                 self.warnings.push(format!(

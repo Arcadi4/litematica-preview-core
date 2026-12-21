@@ -202,11 +202,7 @@ impl BatchPacker {
         self.pack_prepared(PreparedMesh::from_output(mesh))
     }
 
-    pub(crate) fn pack_columns(&mut self, prepared: PreparedMesh) -> Result<MeshBatch, String> {
-        self.pack_prepared(prepared)
-    }
-
-    fn pack_prepared(&mut self, mesh: PreparedMesh) -> Result<MeshBatch, String> {
+    pub(crate) fn pack_prepared(&mut self, mesh: PreparedMesh) -> Result<MeshBatch, String> {
         if mesh.output.greedy_materials.len() != mesh.greedy_transparent.len() {
             return Err(INVALID.into());
         }
