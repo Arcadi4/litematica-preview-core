@@ -150,7 +150,6 @@ fn build(
             liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
         })
         .collect();
-    let liquid_map = (!liquids.is_empty()).then_some(&liquids);
     let mut output = MeshOutput {
         opaque: MeshLayer::new(),
         cutout: MeshLayer::new(),
@@ -162,13 +161,6 @@ fn build(
         chunk_coord: None,
         lod_level: 0,
     };
-    let (dry_groups, fluid_groups) = if column_cuts {
-        boundary_groups(blocks, palette, wet, &bounds)
-    } else {
-        (FxHashMap::default(), FxHashMap::default())
-    };
-    let mut transparent_layers: Vec<TaggedLayer> = Vec::new();
-    let mut greedy_transparent: Vec<Vec<TaggedLayer>> = Vec::new();
     let mut atlas_config = config.clone();
     atlas_config.greedy_meshing = false;
     let source_water = InputBlock::new("minecraft:water").with_property("level", "0");
@@ -183,118 +175,83 @@ fn build(
             .collect(),
         None => palette.iter().map(super::sign_board::strip).collect(),
     };
+    let passes = Passes {
+        pack,
+        config,
+        atlas_config: &atlas_config,
+        shared_atlas,
+        palette,
+        atlas_only,
+        wet,
+        plain: &plain,
+        source_water: &source_water,
+        liquids: (!liquids.is_empty()).then_some(&liquids),
+        alias_missing_refs,
+    };
+    // The full halo shades and culls every face. Faces on a column cut come
+    // from a second mesh of the edge blocks instead, which sees only the
+    // fluid beyond the cut: a face stays closed while its neighbour is absent
+    // and water still joins across it.
+    let cuts =
+        column_cuts.then(|| ColumnCuts::new(blocks, context, palette, wet, &bounds, &source_water));
+    let cut_culler = cuts
+        .as_ref()
+        .filter(|_| config.cull_hidden_faces)
+        .map(|cuts| FaceCuller::new(pack, &cuts.context));
+    let mut transparent_layers: Vec<TaggedLayer> = Vec::new();
+    let mut greedy_transparent: Vec<Vec<TaggedLayer>> = Vec::new();
     let mut boards: Vec<(BlockPosition, usize)> = Vec::new();
     // A second builder is only needed for cutout/missing-texture states in greedy
     // mode. Finish each builder before starting the next to bound scratch memory.
     for pass in [Pass::Fluids, Pass::Greedy, Pass::Atlas] {
-        let wanted = |state: u32| {
-            let state = state as usize;
-            match pass {
-                Pass::Fluids => !matches!(wet[state], Wet::Dry),
-                Pass::Greedy => {
-                    !matches!(wet[state], Wet::Fluid)
-                        && !(config.greedy_meshing && atlas_only[state])
+        if let Some(mut main) = passes.run(
+            pass,
+            culler.as_ref(),
+            blocks,
+            &mut output.atlas,
+            Some(&mut boards),
+        )? {
+            if let Some(cuts) = &cuts {
+                main.retain(|quad| cuts.column.side(quad) == CutSide::None, true);
+            }
+            append_layer(&mut output.opaque, main.opaque)?;
+            append_layer(&mut output.cutout, main.cutout)?;
+            if column_cuts {
+                if !main.transparent.indices.is_empty() {
+                    transparent_layers.push(TaggedLayer::untagged(main.transparent));
                 }
-                Pass::Atlas => {
-                    !matches!(wet[state], Wet::Fluid) && config.greedy_meshing && atlas_only[state]
-                }
-            }
-        };
-        if !blocks.iter().any(|&(_, state)| wanted(state)) {
-            continue;
-        }
-        let active_config = if pass == Pass::Greedy {
-            config
-        } else {
-            &atlas_config
-        };
-        let mut builder = MeshBuilder::new(pack, active_config, culler.as_ref(), liquid_map, None);
-        for &(position, state) in blocks {
-            if !wanted(state) {
-                continue;
-            }
-            if config.cull_occluded_blocks
-                && culler
-                    .as_ref()
-                    .is_some_and(|c| c.is_fully_occluded(position))
-            {
-                continue;
-            }
-            let block = match (pass, &wet[state as usize]) {
-                (Pass::Fluids, Wet::Waterlogged(_)) => &source_water,
-                (_, Wet::Waterlogged(dry)) => dry,
-                _ => plain[state as usize]
-                    .as_ref()
-                    .unwrap_or(&palette[state as usize]),
-            };
-            if pass != Pass::Fluids && plain[state as usize].is_some() {
-                boards.push((position, state as usize));
-            }
-            builder
-                .add_block(position, block)
-                .map_err(|error| error.to_string())?;
-        }
-        // Hand the mesher a pixel-free atlas copy: it only reads atlas regions
-        // to place UVs, and the pixel storage already reached the host as the
-        // shared RGBA pixels, so a queued batch never holds a second copy.
-        let supplied = if alias_missing_refs {
-            alias_missing(output.atlas, builder.texture_refs(), shared_atlas)
-        } else {
-            output.atlas
-        };
-        let (opaque, cutout, transparent, atlas, materials, _) = builder
-            .build(Some(supplied))
-            .map_err(|error| error.to_string())?;
-        // `build(Some)` can silently repack when a generated texture was missed.
-        if !alias_missing_refs {
-            validate_atlas(shared_atlas, &atlas)?;
-        }
-        output.atlas = atlas;
-        append_layer(&mut output.opaque, opaque)?;
-        append_layer(&mut output.cutout, cutout)?;
-        let groups = match pass {
-            Pass::Fluids => &fluid_groups,
-            Pass::Greedy | Pass::Atlas => &dry_groups,
-        };
-        if column_cuts {
-            transparent_layers.extend(split_transparent(transparent, groups, &bounds));
-            if pass == Pass::Fluids {
-                let cut = fluid_cut_layer(&FluidCutInput {
-                    blocks,
-                    palette,
-                    wet,
-                    source_water: &source_water,
-                    liquids: &liquids,
-                    culler: culler.as_ref(),
-                    atlas: &output.atlas,
-                    config,
-                    bounds: &bounds,
-                });
-                transparent_layers.extend(split_transparent(cut, &fluid_groups, &bounds));
-            }
-        } else {
-            append_layer(&mut output.transparent, transparent)?;
-        }
-        for material in materials {
-            if material.texture_png.is_empty() {
-                return Err(format!(
-                    "Greedy material {} has no texture.",
-                    material.texture_path
-                ));
-            }
-            let transparent = into_layer(material.transparent_mesh);
-            let transparent = if column_cuts {
-                greedy_transparent.push(split_transparent(transparent, groups, &bounds));
-                MeshLayer::new()
             } else {
-                transparent
-            };
-            output.greedy_materials.push(GreedyMaterialOutput {
-                texture_path: material.texture_path,
-                opaque: into_layer(material.opaque_mesh),
-                transparent,
-                texture_png: material.texture_png,
-            });
+                append_layer(&mut output.transparent, main.transparent)?;
+            }
+            for mut material in main.materials {
+                if column_cuts {
+                    let layer = std::mem::take(&mut material.transparent);
+                    greedy_transparent.push(if layer.indices.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![TaggedLayer::untagged(layer)]
+                    });
+                }
+                output.greedy_materials.push(material);
+            }
+        }
+        if let Some(cuts) = &cuts
+            && let Some(cut) = passes.run(
+                pass,
+                cut_culler.as_ref(),
+                &cuts.ring,
+                &mut output.atlas,
+                None,
+            )?
+        {
+            cuts.merge(
+                pass,
+                cut,
+                &passes,
+                &mut output,
+                &mut transparent_layers,
+                &mut greedy_transparent,
+            )?;
         }
     }
     if !entities.is_empty() {
@@ -329,11 +286,9 @@ fn build(
             append_layer(&mut output.opaque, opaque)?;
             append_layer(&mut output.cutout, cutout)?;
             if column_cuts {
-                transparent_layers.push(TaggedLayer {
-                    layer: transparent,
-                    cut_side: CutSide::None,
-                    cut_group: CutGroup::None,
-                });
+                if !transparent.indices.is_empty() {
+                    transparent_layers.push(TaggedLayer::untagged(transparent));
+                }
             } else {
                 append_layer(&mut output.transparent, transparent)?;
             }
@@ -378,54 +333,467 @@ fn build(
     Ok((output, transparent_layers, greedy_transparent))
 }
 
-type BoundaryGroups = (
-    FxHashMap<BlockPosition, CutGroup>,
-    FxHashMap<BlockPosition, CutGroup>,
-);
+/// Inputs shared by every builder pass of one build.
+struct Passes<'a> {
+    pack: &'a ResourcePack,
+    config: &'a MesherConfig,
+    atlas_config: &'a MesherConfig,
+    shared_atlas: &'a TextureAtlas,
+    palette: &'a [InputBlock],
+    atlas_only: &'a [bool],
+    wet: &'a [Wet],
+    plain: &'a [Option<InputBlock>],
+    source_water: &'a InputBlock,
+    liquids: Option<&'a FxHashMap<BlockPosition, &'a InputBlock>>,
+    alias_missing_refs: bool,
+}
 
-fn boundary_groups(
-    blocks: &[(BlockPosition, u32)],
-    palette: &[InputBlock],
-    wet: &[Wet],
-    bounds: &BoundingBox,
-) -> BoundaryGroups {
-    let min_x = bounds.min[0].round() as i32;
-    let max_x = bounds.max[0].round() as i32 - 1;
-    let min_z = bounds.min[2].round() as i32;
-    let max_z = bounds.max[2].round() as i32 - 1;
-    let mut dry = FxHashMap::default();
-    let mut fluid = FxHashMap::default();
-    for &(position, state) in blocks {
-        if position.x != min_x && position.x != max_x && position.z != min_z && position.z != max_z
-        {
-            continue;
-        }
-        let block = &palette[state as usize];
-        match &wet[state as usize] {
-            Wet::Dry => {
-                let group = host_cut_group(block);
-                if group != CutGroup::None {
-                    dry.insert(position, group);
-                }
-            }
-            Wet::Fluid => {
-                let group = fluid_cut_group(block);
-                if group != CutGroup::None {
-                    fluid.insert(position, group);
-                }
-            }
-            Wet::Waterlogged(_) => {
-                fluid.insert(position, CutGroup::Water);
-                let group = host_cut_group(block);
-                if group != CutGroup::None {
-                    dry.insert(position, group);
-                }
+struct PassOutput {
+    opaque: MeshLayer,
+    cutout: MeshLayer,
+    transparent: MeshLayer,
+    materials: Vec<GreedyMaterialOutput>,
+}
+
+impl PassOutput {
+    /// Keeps the quads `keep` accepts. A layer that is not independent quads
+    /// stays whole when `keep_unsplit`, and is dropped otherwise.
+    fn retain(&mut self, keep: impl Fn(&[[f32; 3]; 4]) -> bool, keep_unsplit: bool) {
+        let layers = [&mut self.opaque, &mut self.cutout, &mut self.transparent]
+            .into_iter()
+            .chain(
+                self.materials
+                    .iter_mut()
+                    .flat_map(|material| [&mut material.opaque, &mut material.transparent]),
+            );
+        for layer in layers {
+            if !retain_quads(layer, &keep) && !keep_unsplit {
+                *layer = MeshLayer::new();
             }
         }
     }
-    (dry, fluid)
 }
 
+impl Passes<'_> {
+    fn wanted(&self, pass: Pass, state: u32) -> bool {
+        let state = state as usize;
+        match pass {
+            Pass::Fluids => !matches!(self.wet[state], Wet::Dry),
+            Pass::Greedy => {
+                !matches!(self.wet[state], Wet::Fluid)
+                    && !(self.config.greedy_meshing && self.atlas_only[state])
+            }
+            Pass::Atlas => {
+                !matches!(self.wet[state], Wet::Fluid)
+                    && self.config.greedy_meshing
+                    && self.atlas_only[state]
+            }
+        }
+    }
+
+    /// Meshes the `pass` states of `blocks`, recording sign boards when given.
+    fn run(
+        &self,
+        pass: Pass,
+        culler: Option<&FaceCuller<'_>>,
+        blocks: &[(BlockPosition, u32)],
+        atlas: &mut TextureAtlas,
+        mut boards: Option<&mut Vec<(BlockPosition, usize)>>,
+    ) -> Result<Option<PassOutput>, String> {
+        if !blocks.iter().any(|&(_, state)| self.wanted(pass, state)) {
+            return Ok(None);
+        }
+        let active_config = if pass == Pass::Greedy {
+            self.config
+        } else {
+            self.atlas_config
+        };
+        let mut builder = MeshBuilder::new(self.pack, active_config, culler, self.liquids, None);
+        for &(position, state) in blocks {
+            if !self.wanted(pass, state) {
+                continue;
+            }
+            if self.config.cull_occluded_blocks
+                && culler.is_some_and(|c| c.is_fully_occluded(position))
+            {
+                continue;
+            }
+            let block = match (pass, &self.wet[state as usize]) {
+                (Pass::Fluids, Wet::Waterlogged(_)) => self.source_water,
+                (_, Wet::Waterlogged(dry)) => dry,
+                _ => self.plain[state as usize]
+                    .as_ref()
+                    .unwrap_or(&self.palette[state as usize]),
+            };
+            if pass != Pass::Fluids
+                && self.plain[state as usize].is_some()
+                && let Some(boards) = &mut boards
+            {
+                boards.push((position, state as usize));
+            }
+            builder
+                .add_block(position, block)
+                .map_err(|error| error.to_string())?;
+        }
+        // Hand the mesher a pixel-free atlas copy: it only reads atlas regions
+        // to place UVs, and the pixel storage already reached the host as the
+        // shared RGBA pixels, so a queued batch never holds a second copy.
+        let current = std::mem::replace(atlas, TextureAtlas::empty());
+        let supplied = if self.alias_missing_refs {
+            alias_missing(current, builder.texture_refs(), self.shared_atlas)
+        } else {
+            current
+        };
+        let (opaque, cutout, transparent, built, materials, _) = builder
+            .build(Some(supplied))
+            .map_err(|error| error.to_string())?;
+        // `build(Some)` can silently repack when a generated texture was missed.
+        if !self.alias_missing_refs {
+            validate_atlas(self.shared_atlas, &built)?;
+        }
+        *atlas = built;
+        let materials = materials
+            .into_iter()
+            .map(|material| {
+                if material.texture_png.is_empty() {
+                    return Err(format!(
+                        "Greedy material {} has no texture.",
+                        material.texture_path
+                    ));
+                }
+                Ok(GreedyMaterialOutput {
+                    texture_path: material.texture_path,
+                    opaque: into_layer(material.opaque_mesh),
+                    transparent: into_layer(material.transparent_mesh),
+                    texture_png: material.texture_png,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(PassOutput {
+            opaque,
+            cutout,
+            transparent,
+            materials,
+        }))
+    }
+}
+
+/// Inclusive horizontal block range of the meshed column.
+#[derive(Clone, Copy)]
+struct Column {
+    min: [i32; 2],
+    max: [i32; 2],
+}
+
+impl Column {
+    fn new(bounds: &BoundingBox) -> Self {
+        Self {
+            min: [bounds.min[0].round() as i32, bounds.min[2].round() as i32],
+            max: [
+                bounds.max[0].round() as i32 - 1,
+                bounds.max[2].round() as i32 - 1,
+            ],
+        }
+    }
+
+    fn contains(self, p: BlockPosition) -> bool {
+        (self.min[0]..=self.max[0]).contains(&p.x) && (self.min[1]..=self.max[1]).contains(&p.z)
+    }
+
+    fn on_edge(self, p: BlockPosition) -> bool {
+        self.contains(p)
+            && (p.x == self.min[0]
+                || p.x == self.max[0]
+                || p.z == self.min[1]
+                || p.z == self.max[1])
+    }
+
+    /// The cut plane holding all four corners of a quad.
+    fn side(self, quad: &[[f32; 3]; 4]) -> CutSide {
+        const EPSILON: f32 = 0.01;
+        let planes = [
+            (CutSide::NegX, 0, self.min[0] as f32 - 0.5),
+            (CutSide::PosX, 0, self.max[0] as f32 + 0.5),
+            (CutSide::NegZ, 2, self.min[1] as f32 - 0.5),
+            (CutSide::PosZ, 2, self.max[1] as f32 + 0.5),
+        ];
+        planes
+            .into_iter()
+            .find(|&(_, axis, plane)| {
+                quad.iter()
+                    .all(|corner| (corner[axis] - plane).abs() <= EPSILON)
+            })
+            .map_or(CutSide::None, |(side, _, _)| side)
+    }
+
+    /// The edge block behind one cell of a cut face.
+    fn owner(self, side: CutSide, quad: &[[f32; 3]; 4]) -> BlockPosition {
+        let cell = |axis: usize| {
+            let low = quad
+                .iter()
+                .map(|corner| corner[axis])
+                .fold(f32::INFINITY, f32::min);
+            (low + 0.5 + 0.001).floor() as i32
+        };
+        let (x, z) = match side {
+            CutSide::NegX => (self.min[0], cell(2)),
+            CutSide::PosX => (self.max[0], cell(2)),
+            CutSide::NegZ => (cell(0), self.min[1]),
+            CutSide::PosZ => (cell(0), self.max[1]),
+            CutSide::None => return BlockPosition::new(i32::MIN, i32::MIN, i32::MIN),
+        };
+        BlockPosition::new(x, cell(1), z)
+    }
+}
+
+/// The edge blocks of a column and what they see across its cuts.
+struct ColumnCuts<'s> {
+    column: Column,
+    ring: Vec<(BlockPosition, u32)>,
+    /// Edge blocks plus the fluid beyond each cut. A waterlogged neighbour
+    /// contributes only its water, so its block never culls a cut face.
+    context: Vec<(BlockPosition, &'s InputBlock)>,
+    dry_groups: FxHashMap<BlockPosition, CutGroup>,
+    fluid_groups: FxHashMap<BlockPosition, CutGroup>,
+}
+
+impl<'s> ColumnCuts<'s> {
+    fn new(
+        blocks: &[(BlockPosition, u32)],
+        context: &[(BlockPosition, &'s InputBlock)],
+        palette: &[InputBlock],
+        wet: &[Wet],
+        bounds: &BoundingBox,
+        source_water: &'s InputBlock,
+    ) -> Self {
+        let column = Column::new(bounds);
+        let ring: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|&(position, _)| column.on_edge(position))
+            .collect();
+        let mut dry_groups = FxHashMap::default();
+        let mut fluid_groups = FxHashMap::default();
+        for &(position, state) in &ring {
+            let block = &palette[state as usize];
+            let (dry, fluid) = match &wet[state as usize] {
+                Wet::Dry => (host_cut_group(block), CutGroup::None),
+                Wet::Fluid => (CutGroup::None, fluid_cut_group(block)),
+                Wet::Waterlogged(_) => (host_cut_group(block), CutGroup::Water),
+            };
+            if dry != CutGroup::None {
+                dry_groups.insert(position, dry);
+            }
+            if fluid != CutGroup::None {
+                fluid_groups.insert(position, fluid);
+            }
+        }
+        let context = context
+            .iter()
+            .filter_map(|&(position, block)| {
+                if column.contains(position) {
+                    column.on_edge(position).then_some((position, block))
+                } else if liquid::FluidState::from_block(block).is_some() {
+                    Some((position, block))
+                } else {
+                    liquid::is_waterlogged(block).then_some((position, source_water))
+                }
+            })
+            .collect();
+        Self {
+            column,
+            ring,
+            context,
+            dry_groups,
+            fluid_groups,
+        }
+    }
+
+    /// Adds the cut faces of one edge pass: opaque and cutout faces join
+    /// their layers, blended faces split into tagged parts.
+    fn merge(
+        &self,
+        pass: Pass,
+        mut cut: PassOutput,
+        passes: &Passes<'_>,
+        output: &mut MeshOutput,
+        transparent_layers: &mut Vec<TaggedLayer>,
+        greedy_transparent: &mut Vec<Vec<TaggedLayer>>,
+    ) -> Result<(), String> {
+        cut.retain(|quad| self.column.side(quad) != CutSide::None, false);
+        append_layer(&mut output.opaque, cut.opaque)?;
+        append_layer(&mut output.cutout, cut.cutout)?;
+        let groups = if pass == Pass::Fluids {
+            &self.fluid_groups
+        } else {
+            &self.dry_groups
+        };
+        transparent_layers.extend(self.split(cut.transparent, groups));
+        if pass == Pass::Fluids {
+            let walls = self.fluid_walls(passes, &output.atlas);
+            transparent_layers.extend(self.split(walls, &self.fluid_groups));
+        }
+        for mut material in cut.materials {
+            let layers = self.split(std::mem::take(&mut material.transparent), groups);
+            match output
+                .greedy_materials
+                .iter()
+                .position(|known| known.texture_path == material.texture_path)
+            {
+                Some(index) => {
+                    append_layer(&mut output.greedy_materials[index].opaque, material.opaque)?;
+                    greedy_transparent[index].extend(layers);
+                }
+                None => {
+                    output.greedy_materials.push(material);
+                    greedy_transparent.push(layers);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Splits blended cut faces into one part per side and cull group, each
+    /// quad covering one edge cell. Faces without a grouped cell stay whole.
+    fn split(
+        &self,
+        layer: MeshLayer,
+        groups: &FxHashMap<BlockPosition, CutGroup>,
+    ) -> Vec<TaggedLayer> {
+        if layer.indices.is_empty() {
+            return Vec::new();
+        }
+        if groups.is_empty() {
+            return vec![TaggedLayer::untagged(layer)];
+        }
+        let Some(quads) = quad_layout(&layer) else {
+            debug_assert!(false, "schematic-mesher emitted shared quad vertices");
+            return vec![TaggedLayer::untagged(layer)];
+        };
+        let mut kept = MeshLayer::new();
+        let mut cuts: std::collections::BTreeMap<(CutSide, CutGroup), MeshLayer> =
+            std::collections::BTreeMap::new();
+        for index in 0..quads {
+            let base = index * 4;
+            let pattern: [u32; 6] =
+                std::array::from_fn(|i| layer.indices[index * 6 + i] - base as u32);
+            let quad = Quad::read(&layer, base);
+            let side = self.column.side(&quad.positions);
+            let group = |cell: &Quad| {
+                groups
+                    .get(&self.column.owner(side, &cell.positions))
+                    .copied()
+            };
+            let steps = [
+                edge_steps(quad.positions[0], quad.positions[1]),
+                edge_steps(quad.positions[0], quad.positions[3]),
+            ];
+            if side == CutSide::None
+                || (steps != [1, 1] && !quad.cells(steps).any(|cell| group(&cell).is_some()))
+            {
+                quad.push(&mut kept, &pattern);
+                continue;
+            }
+            for cell in quad.cells(steps) {
+                match group(&cell) {
+                    Some(group) => cell.push(cuts.entry((side, group)).or_default(), &pattern),
+                    None => cell.push(&mut kept, &pattern),
+                }
+            }
+        }
+        let mut result = Vec::with_capacity(cuts.len() + 1);
+        if !kept.indices.is_empty() {
+            result.push(TaggedLayer::untagged(kept));
+        }
+        result.extend(
+            cuts.into_iter()
+                .map(|((cut_side, cut_group), layer)| TaggedLayer {
+                    layer,
+                    cut_side,
+                    cut_group,
+                }),
+        );
+        result
+    }
+
+    /// Restores the fluid sides the mesher culled against the same fluid
+    /// beyond a cut, so a column can draw them while its neighbour is absent.
+    fn fluid_walls(&self, passes: &Passes<'_>, atlas: &TextureAtlas) -> MeshLayer {
+        let mut layer = MeshLayer::new();
+        let Some(liquids) = passes.liquids else {
+            return layer;
+        };
+        let Column { min, max } = self.column;
+        for &(position, state) in &self.ring {
+            let block = match &passes.wet[state as usize] {
+                Wet::Dry => continue,
+                Wet::Waterlogged(_) => passes.source_water,
+                Wet::Fluid => &passes.palette[state as usize],
+            };
+            let Some(fluid) = liquid::FluidState::from_block(block) else {
+                continue;
+            };
+            let mut cut_sides = [CutSide::None; 4];
+            let mut cut_count = 0;
+            for (on_boundary, side, neighbor) in [
+                (
+                    position.x == min[0],
+                    CutSide::NegX,
+                    BlockPosition::new(position.x - 1, position.y, position.z),
+                ),
+                (
+                    position.x == max[0],
+                    CutSide::PosX,
+                    BlockPosition::new(position.x + 1, position.y, position.z),
+                ),
+                (
+                    position.z == min[1],
+                    CutSide::NegZ,
+                    BlockPosition::new(position.x, position.y, position.z - 1),
+                ),
+                (
+                    position.z == max[1],
+                    CutSide::PosZ,
+                    BlockPosition::new(position.x, position.y, position.z + 1),
+                ),
+            ] {
+                let same_fluid = on_boundary
+                    && liquids.get(&neighbor).is_some_and(|neighbor| {
+                        liquid::FluidState::from_block(neighbor)
+                            .is_some_and(|neighbor| neighbor.fluid_type == fluid.fluid_type)
+                            || (fluid.fluid_type == liquid::FluidType::Water
+                                && liquid::is_waterlogged(neighbor))
+                    });
+                if same_fluid {
+                    cut_sides[cut_count] = side;
+                    cut_count += 1;
+                }
+            }
+            if cut_count == 0 {
+                continue;
+            }
+            let heights = liquid::corner_heights(position, &fluid, liquids);
+            let base_color = match fluid.fluid_type {
+                liquid::FluidType::Water => {
+                    let mut color = passes.config.tint_provider.colors().water;
+                    color[3] = 0.8;
+                    color
+                }
+                liquid::FluidType::Lava => [1.0, 1.0, 1.0, 1.0],
+            };
+            let Some(region) = atlas
+                .get_region(fluid.flow_texture())
+                .or_else(|| super::atlas::missing_region(atlas))
+            else {
+                continue;
+            };
+            for &side in &cut_sides[..cut_count] {
+                push_fluid_side(&mut layer, position, heights, base_color, side, region);
+            }
+        }
+        layer
+    }
+}
 fn fluid_cut_group(block: &InputBlock) -> CutGroup {
     match block.block_id() {
         "water" => CutGroup::Water,
@@ -467,91 +835,6 @@ pub(super) fn host_cut_group(block: &InputBlock) -> CutGroup {
         return CutGroup::HoneyBlock;
     }
     CutGroup::None
-}
-
-struct FluidCutInput<'a, 'c> {
-    blocks: &'a [(BlockPosition, u32)],
-    palette: &'a [InputBlock],
-    wet: &'a [Wet],
-    source_water: &'a InputBlock,
-    liquids: &'a FxHashMap<BlockPosition, &'a InputBlock>,
-    culler: Option<&'c FaceCuller<'c>>,
-    atlas: &'a TextureAtlas,
-    config: &'a MesherConfig,
-    bounds: &'a BoundingBox,
-}
-
-fn fluid_cut_layer(input: &FluidCutInput<'_, '_>) -> MeshLayer {
-    let min_x = input.bounds.min[0].round() as i32;
-    let max_x = input.bounds.max[0].round() as i32 - 1;
-    let min_z = input.bounds.min[2].round() as i32;
-    let max_z = input.bounds.max[2].round() as i32 - 1;
-    let mut layer = MeshLayer::new();
-    for &(position, state) in input.blocks {
-        let block = match &input.wet[state as usize] {
-            Wet::Dry => continue,
-            Wet::Waterlogged(_) => input.source_water,
-            Wet::Fluid => &input.palette[state as usize],
-        };
-        let Some(fluid) = liquid::FluidState::from_block(block) else {
-            continue;
-        };
-        let mut cut_sides = [CutSide::None; 4];
-        let mut cut_count = 0;
-        for (on_boundary, side) in [
-            (position.x == min_x, CutSide::NegX),
-            (position.x == max_x, CutSide::PosX),
-            (position.z == min_z, CutSide::NegZ),
-            (position.z == max_z, CutSide::PosZ),
-        ] {
-            if !on_boundary {
-                continue;
-            }
-            let neighbor = match side {
-                CutSide::NegX => BlockPosition::new(position.x - 1, position.y, position.z),
-                CutSide::PosX => BlockPosition::new(position.x + 1, position.y, position.z),
-                CutSide::NegZ => BlockPosition::new(position.x, position.y, position.z - 1),
-                CutSide::PosZ => BlockPosition::new(position.x, position.y, position.z + 1),
-                CutSide::None => continue,
-            };
-            let same_fluid = input.liquids.get(&neighbor).is_some_and(|neighbor| {
-                liquid::FluidState::from_block(neighbor)
-                    .is_some_and(|neighbor| neighbor.fluid_type == fluid.fluid_type)
-                    || (fluid.fluid_type == liquid::FluidType::Water
-                        && liquid::is_waterlogged(neighbor))
-            });
-            let opaque = input
-                .culler
-                .is_some_and(|culler| culler.is_fully_opaque_at(neighbor));
-            if same_fluid || opaque {
-                cut_sides[cut_count] = side;
-                cut_count += 1;
-            }
-        }
-        if cut_count == 0 {
-            continue;
-        }
-        let heights = liquid::corner_heights(position, &fluid, input.liquids);
-        let base_color = match fluid.fluid_type {
-            liquid::FluidType::Water => {
-                let mut color = input.config.tint_provider.colors().water;
-                color[3] = 0.8;
-                color
-            }
-            liquid::FluidType::Lava => [1.0, 1.0, 1.0, 1.0],
-        };
-        let Some(region) = input
-            .atlas
-            .get_region(fluid.flow_texture())
-            .or_else(|| super::atlas::missing_region(input.atlas))
-        else {
-            continue;
-        };
-        for &side in &cut_sides[..cut_count] {
-            push_fluid_side(&mut layer, position, heights, base_color, side, region);
-        }
-    }
-    layer
 }
 
 fn push_fluid_side(
@@ -648,123 +931,52 @@ fn push_fluid_quad(
     }
 }
 
-fn split_transparent(
-    layer: MeshLayer,
-    groups: &FxHashMap<BlockPosition, CutGroup>,
-    bounds: &BoundingBox,
-) -> Vec<TaggedLayer> {
-    if layer.indices.is_empty() {
-        return Vec::new();
-    }
-    let Some(quads) = quad_layout(&layer) else {
-        return vec![TaggedLayer {
-            layer,
-            cut_side: CutSide::None,
-            cut_group: CutGroup::None,
-        }];
-    };
-    let sides: Vec<CutSide> = (0..quads)
-        .map(|quad| quad_cut_side(&layer, quad, bounds))
-        .collect();
-    if sides.iter().all(|side| *side == CutSide::None) {
-        return vec![TaggedLayer {
-            layer,
-            cut_side: CutSide::None,
-            cut_group: CutGroup::None,
-        }];
-    }
-    let mut kept = MeshLayer::new();
-    let mut cuts: std::collections::BTreeMap<(CutSide, CutGroup), MeshLayer> =
-        std::collections::BTreeMap::new();
-    for (quad, &side) in sides.iter().enumerate() {
-        let base = quad * 4;
-        let pattern: [u32; 6] = std::array::from_fn(|i| {
-            layer.indices[quad * 6 + i] - u32::try_from(base).unwrap_or(u32::MAX)
-        });
-        if side == CutSide::None {
-            copy_quad(&layer, base, &pattern, &mut kept);
-            continue;
-        }
-        let positions: [[f32; 3]; 4] = std::array::from_fn(|i| layer.positions[base + i]);
-        let uvs: [[f32; 2]; 4] = std::array::from_fn(|i| layer.uvs[base + i]);
-        let normals: [[f32; 3]; 4] = std::array::from_fn(|i| layer.normals[base + i]);
-        let colors: [[f32; 4]; 4] = std::array::from_fn(|i| layer.colors[base + i]);
-        let steps_s = edge_steps(positions[0], positions[1]);
-        let steps_t = edge_steps(positions[0], positions[3]);
-        if steps_s == 1 && steps_t == 1 {
-            let owner = cell_owner(side, &positions, bounds);
-            let group = groups.get(&owner).copied().filter(|g| *g != CutGroup::None);
-            if let Some(group) = group {
-                push_quad(
-                    cuts.entry((side, group)).or_default(),
-                    &positions,
-                    &uvs,
-                    &normals,
-                    &colors,
-                    &pattern,
-                );
-            } else {
-                copy_quad(&layer, base, &pattern, &mut kept);
-            }
-            continue;
-        }
-        for j in 0..steps_t {
-            for i in 0..steps_s {
-                let s0 = i as f32 / steps_s as f32;
-                let s1 = (i + 1) as f32 / steps_s as f32;
-                let t0 = j as f32 / steps_t as f32;
-                let t1 = (j + 1) as f32 / steps_t as f32;
-                let corners = [(s0, t0), (s1, t0), (s1, t1), (s0, t1)];
-                let cell_positions = corners.map(|(s, t)| bilerp(&positions, s, t));
-                let cell_uvs = corners.map(|(s, t)| bilerp(&uvs, s, t));
-                let cell_normals = corners.map(|(s, t)| bilerp(&normals, s, t));
-                let cell_colors = corners.map(|(s, t)| bilerp(&colors, s, t));
-                let owner = cell_owner(side, &cell_positions, bounds);
-                let target = if let Some(group) = groups
-                    .get(&owner)
-                    .copied()
-                    .filter(|group| *group != CutGroup::None)
-                {
-                    cuts.entry((side, group)).or_default()
-                } else {
-                    &mut kept
-                };
-                push_quad(
-                    target,
-                    &cell_positions,
-                    &cell_uvs,
-                    &cell_normals,
-                    &cell_colors,
-                    &pattern,
-                );
-            }
+/// One independent quad's vertex attributes.
+#[derive(Clone, Copy)]
+struct Quad {
+    positions: [[f32; 3]; 4],
+    normals: [[f32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    colors: [[f32; 4]; 4],
+}
+
+impl Quad {
+    fn read(layer: &MeshLayer, base: usize) -> Self {
+        Self {
+            positions: std::array::from_fn(|i| layer.positions[base + i]),
+            normals: std::array::from_fn(|i| layer.normals[base + i]),
+            uvs: std::array::from_fn(|i| layer.uvs[base + i]),
+            colors: std::array::from_fn(|i| layer.colors[base + i]),
         }
     }
-    if cuts.is_empty() {
-        return vec![TaggedLayer {
-            layer,
-            cut_side: CutSide::None,
-            cut_group: CutGroup::None,
-        }];
+
+    /// The `steps[0]` by `steps[1]` unit cells of this quad, row by row.
+    fn cells(self, steps: [usize; 2]) -> impl Iterator<Item = Quad> {
+        (0..steps[1]).flat_map(move |j| {
+            (0..steps[0]).map(move |i| {
+                let s = [i, i + 1].map(|v| v as f32 / steps[0] as f32);
+                let t = [j, j + 1].map(|v| v as f32 / steps[1] as f32);
+                let corners = [(s[0], t[0]), (s[1], t[0]), (s[1], t[1]), (s[0], t[1])];
+                Quad {
+                    positions: corners.map(|(s, t)| bilerp(&self.positions, s, t)),
+                    normals: corners.map(|(s, t)| bilerp(&self.normals, s, t)),
+                    uvs: corners.map(|(s, t)| bilerp(&self.uvs, s, t)),
+                    colors: corners.map(|(s, t)| bilerp(&self.colors, s, t)),
+                }
+            })
+        })
     }
-    let mut result = Vec::with_capacity(cuts.len() + 1);
-    if !kept.indices.is_empty() {
-        result.push(TaggedLayer {
-            layer: kept,
-            cut_side: CutSide::None,
-            cut_group: CutGroup::None,
-        });
+
+    fn push(&self, target: &mut MeshLayer, pattern: &[u32; 6]) {
+        let base = target.positions.len() as u32;
+        target.positions.extend_from_slice(&self.positions);
+        target.normals.extend_from_slice(&self.normals);
+        target.uvs.extend_from_slice(&self.uvs);
+        target.colors.extend_from_slice(&self.colors);
+        target
+            .indices
+            .extend(pattern.iter().map(|&local| base + local));
     }
-    for ((cut_side, cut_group), layer) in cuts {
-        if !layer.indices.is_empty() {
-            result.push(TaggedLayer {
-                layer,
-                cut_side,
-                cut_group,
-            });
-        }
-    }
-    result
 }
 
 fn quad_layout(layer: &MeshLayer) -> Option<usize> {
@@ -789,22 +1001,41 @@ fn quad_layout(layer: &MeshLayer) -> Option<usize> {
     Some(quads)
 }
 
-fn quad_cut_side(layer: &MeshLayer, quad: usize, bounds: &BoundingBox) -> CutSide {
-    const EPSILON: f32 = 0.01;
-    let base = quad * 4;
-    let planes = [
-        (CutSide::NegX, 0, bounds.min[0] - 0.5),
-        (CutSide::PosX, 0, bounds.max[0] - 0.5),
-        (CutSide::NegZ, 2, bounds.min[2] - 0.5),
-        (CutSide::PosZ, 2, bounds.max[2] - 0.5),
-    ];
-    for (side, axis, plane) in planes {
-        let on_plane = (0..4).all(|i| (layer.positions[base + i][axis] - plane).abs() <= EPSILON);
-        if on_plane {
-            return side;
-        }
+/// Compacts `layer` in place to the quads `keep` accepts. Returns false,
+/// leaving the layer untouched, when it is not independent quads.
+fn retain_quads(layer: &mut MeshLayer, keep: impl Fn(&[[f32; 3]; 4]) -> bool) -> bool {
+    if layer.indices.is_empty() {
+        return true;
     }
-    CutSide::None
+    let Some(quads) = quad_layout(layer) else {
+        debug_assert!(false, "schematic-mesher emitted shared quad vertices");
+        return false;
+    };
+    let mut kept = 0;
+    for quad in 0..quads {
+        let base = quad * 4;
+        let corners: [[f32; 3]; 4] = std::array::from_fn(|i| layer.positions[base + i]);
+        if !keep(&corners) {
+            continue;
+        }
+        if kept != quad {
+            let to = kept * 4;
+            layer.positions.copy_within(base..base + 4, to);
+            layer.normals.copy_within(base..base + 4, to);
+            layer.uvs.copy_within(base..base + 4, to);
+            layer.colors.copy_within(base..base + 4, to);
+            for i in 0..6 {
+                layer.indices[kept * 6 + i] = layer.indices[quad * 6 + i] - base as u32 + to as u32;
+            }
+        }
+        kept += 1;
+    }
+    layer.positions.truncate(kept * 4);
+    layer.normals.truncate(kept * 4);
+    layer.uvs.truncate(kept * 4);
+    layer.colors.truncate(kept * 4);
+    layer.indices.truncate(kept * 6);
+    true
 }
 
 fn edge_steps(a: [f32; 3], b: [f32; 3]) -> usize {
@@ -826,52 +1057,6 @@ fn bilerp<const N: usize>(values: &[[f32; N]; 4], s: f32, t: f32) -> [f32; N] {
             + w11 * values[2][axis]
             + w01 * values[3][axis]
     })
-}
-
-fn cell_owner(side: CutSide, positions: &[[f32; 3]; 4], bounds: &BoundingBox) -> BlockPosition {
-    let min = std::array::from_fn::<f32, 3, _>(|axis| {
-        positions
-            .iter()
-            .map(|position| position[axis])
-            .fold(f32::INFINITY, f32::min)
-    });
-    let axis_center = |axis: usize| (min[axis] + 0.5 + 0.001).floor() as i32;
-    let (x, z) = match side {
-        CutSide::NegX => (bounds.min[0].round() as i32, axis_center(2)),
-        CutSide::PosX => (bounds.max[0].round() as i32 - 1, axis_center(2)),
-        CutSide::NegZ => (axis_center(0), bounds.min[2].round() as i32),
-        CutSide::PosZ => (axis_center(0), bounds.max[2].round() as i32 - 1),
-        CutSide::None => return BlockPosition::new(i32::MIN, i32::MIN, i32::MIN),
-    };
-    BlockPosition::new(x, axis_center(1), z)
-}
-
-fn copy_quad(layer: &MeshLayer, base: usize, pattern: &[u32; 6], target: &mut MeshLayer) {
-    let positions: [[f32; 3]; 4] = std::array::from_fn(|i| layer.positions[base + i]);
-    let uvs: [[f32; 2]; 4] = std::array::from_fn(|i| layer.uvs[base + i]);
-    let normals: [[f32; 3]; 4] = std::array::from_fn(|i| layer.normals[base + i]);
-    let colors: [[f32; 4]; 4] = std::array::from_fn(|i| layer.colors[base + i]);
-    push_quad(target, &positions, &uvs, &normals, &colors, pattern);
-}
-
-fn push_quad(
-    target: &mut MeshLayer,
-    positions: &[[f32; 3]; 4],
-    uvs: &[[f32; 2]; 4],
-    normals: &[[f32; 3]; 4],
-    colors: &[[f32; 4]; 4],
-    pattern: &[u32; 6],
-) {
-    let base = target.positions.len() as u32;
-    for i in 0..4 {
-        target.positions.push(positions[i]);
-        target.uvs.push(uvs[i]);
-        target.normals.push(normals[i]);
-        target.colors.push(colors[i]);
-    }
-    for &local in pattern {
-        target.indices.push(base + local);
-    }
 }
 
 /// Reject padded culler bounds, dimensions, and address space that cannot be

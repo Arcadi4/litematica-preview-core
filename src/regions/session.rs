@@ -262,15 +262,6 @@ impl<'a> RegionSession<'a> {
         self.ensure_palette_vectors();
         let context_blocks: Vec<(BlockPosition, &InputBlock)> = context
             .iter()
-            .filter(|&&(p, index)| {
-                !self.independent_columns
-                    || ((mesh_min[0]..mesh_max[0]).contains(&i64::from(p.x))
-                        && (mesh_min[2]..mesh_max[2]).contains(&i64::from(p.z)))
-                    || !matches!(
-                        self.wet.get(index as usize),
-                        Some(crate::meshing::builder::Wet::Dry)
-                    )
-            })
             .map(|&(position, index)| {
                 self.palette
                     .blocks

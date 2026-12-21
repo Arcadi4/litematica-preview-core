@@ -103,7 +103,7 @@ pub(crate) struct TaggedLayer {
 }
 
 impl TaggedLayer {
-    fn untagged(layer: MeshLayer) -> Self {
+    pub(crate) fn untagged(layer: MeshLayer) -> Self {
         Self {
             layer,
             cut_side: CutSide::None,
