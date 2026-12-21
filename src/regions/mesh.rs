@@ -2,8 +2,9 @@
 
 use nucleation::meshing::{MeshConfig, ResourcePackSource};
 use schematic_mesher::resolver::ModelResolver;
-use schematic_mesher::{BlockPosition, BoundingBox, InputBlock, MeshOutput};
+use schematic_mesher::{BlockPosition, BoundingBox, InputBlock};
 
+use crate::batch::PreparedMesh;
 use crate::meshing::{
     self, EntityInstance,
     builder::{self, MeshParams, Wet},
@@ -21,6 +22,7 @@ pub(crate) struct MeshChunkView<'a> {
     pub entities: &'a [EntityInstance],
     pub bounds: BoundingBox,
     pub coord: (i32, i32, i32),
+    pub column_cuts: bool,
 }
 
 /// Per-palette-state greedy and liquid classification, one pass per state.
@@ -49,11 +51,11 @@ pub(crate) fn mesh_chunk(
     atlas: &crate::PackAtlas,
     config: &MeshConfig,
     view: MeshChunkView<'_>,
-) -> Result<MeshOutput, String> {
+) -> Result<PreparedMesh, String> {
     let config = meshing::mesher_config(config);
     let coord = view.coord;
     let bounds = view.bounds;
-    let mut output = builder::mesh(MeshParams {
+    let params = MeshParams {
         pack: pack.pack(),
         config: &config,
         shared_atlas: atlas.atlas(),
@@ -67,10 +69,15 @@ pub(crate) fn mesh_chunk(
         bounds,
         alias_missing_refs: true,
         font: atlas.font.as_ref(),
-    })?;
-    output.chunk_coord = Some(coord);
-    output.bounds = bounds;
-    Ok(output)
+    };
+    let mut prepared = if view.column_cuts {
+        builder::mesh_columns(params)?
+    } else {
+        PreparedMesh::from_output(builder::mesh(params)?)
+    };
+    prepared.output.chunk_coord = Some(coord);
+    prepared.output.bounds = bounds;
+    Ok(prepared)
 }
 
 #[cfg(test)]
@@ -110,14 +117,12 @@ mod tests {
                 entities: &[],
                 bounds,
                 coord: (0, 0, 0),
+                column_cuts: false,
             },
         )
         .unwrap();
-        assert_eq!(output.chunk_coord, Some((0, 0, 0)));
-        assert_eq!(output.bounds, bounds);
-        assert!(
-            crate::parts(&output).next().is_some(),
-            "the stone chunk produced no geometry"
-        );
+        assert_eq!(output.output.chunk_coord, Some((0, 0, 0)));
+        assert_eq!(output.output.bounds, bounds);
+        assert!(!output.is_empty(), "the stone chunk produced no geometry");
     }
 }

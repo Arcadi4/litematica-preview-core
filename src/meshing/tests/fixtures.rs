@@ -28,6 +28,14 @@ pub(crate) fn test_pack_with_font(font: Option<(u32, u32, Vec<u8>)>) -> Resource
     for (name, alpha) in [
         ("stone", 255),
         ("glass", 128),
+        ("ice", 128),
+        ("packed_ice", 128),
+        ("blue_ice", 128),
+        ("frosted_ice", 128),
+        ("white_stained_glass", 128),
+        ("tinted_glass", 128),
+        ("slime_block", 128),
+        ("honey_block", 128),
         ("oak_leaves", 0),
         ("unknown_texture", 255),
     ] {
