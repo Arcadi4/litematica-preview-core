@@ -924,6 +924,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// Meshes column (0, 0) with `edge` beside `neighbour` in column (1, 0).
+    fn edge_batch(
+        columns: bool,
+        edge: &[([i32; 3], &str)],
+        neighbour: &[([i32; 3], &str)],
+        name: &str,
+    ) -> crate::MeshBatch {
+        let pack = pack().unwrap();
+        let directory = temp_dir(name);
+        let path = write_region(
+            &directory,
+            (0, 0),
+            &[
+                ((0, 0), zlib_record(&chunk_nbt(0, 0, edge))),
+                ((1, 0), zlib_record(&chunk_nbt(1, 0, neighbour))),
+            ],
+        );
+        let open = if columns {
+            RegionSession::open_columns
+        } else {
+            RegionSession::open
+        };
+        let mut session = open(&[path], &pack, atlas(&pack), options(16), &|| Ok(())).unwrap();
+        session.set_requests(&[(0, 0, 0)]);
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing column");
+        };
+        let _ = std::fs::remove_dir_all(directory);
+        batch
+    }
+
+    #[test]
+    fn column_edges_keep_ambient_occlusion_from_the_neighbour_column() {
+        if pack().is_none() {
+            return;
+        }
+        let top_colors = |batch: &crate::MeshBatch| {
+            let stride = batch.vertex_stride as usize;
+            let mut colors: Vec<u8> = batch
+                .parts
+                .iter()
+                .flat_map(|part| {
+                    (0..part.vertex_count as usize).map(move |v| part.vertex_offset + v * stride)
+                })
+                .filter(|&vertex| batch.geometry[vertex + stride - 7] == 127)
+                .map(|vertex| batch.geometry[vertex + stride - 4])
+                .collect();
+            colors.sort_unstable();
+            colors
+        };
+        let edge = [([15, 0, 0], "minecraft:stone")];
+        let step = [([0, 1, 0], "minecraft:stone")];
+        let regions = top_colors(&edge_batch(false, &edge, &step, "ao-region"));
+        let columns = top_colors(&edge_batch(true, &edge, &step, "ao-columns"));
+        assert!(regions[0] < 255, "the neighbour column shades the edge");
+        assert_eq!(columns, regions);
+    }
+
+    #[test]
+    fn waterlogged_neighbours_do_not_cull_column_cut_faces() {
+        if pack().is_none() {
+            return;
+        }
+        let leaves = "minecraft:oak_leaves[distance=1,persistent=true,waterlogged=false]";
+        let edge = [([15, 0, 0], leaves)];
+        let wet = [(
+            [0, 0, 0],
+            "minecraft:oak_leaves[distance=1,persistent=true,waterlogged=true]",
+        )];
+        let dry = [([0, 0, 0], leaves)];
+        let wet = edge_batch(true, &edge, &wet, "waterlogged-cut");
+        let dry = edge_batch(true, &edge, &dry, "dry-cut");
+        assert_eq!(wet.info.triangle_count, dry.info.triangle_count);
+        assert!(dry.info.triangle_count >= 12, "the +X leaf face is kept");
+    }
+
     #[test]
     fn neighbouring_water_columns_tag_their_shared_cut_walls() {
         let Some(pack) = pack() else { return };

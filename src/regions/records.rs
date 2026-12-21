@@ -484,9 +484,22 @@ pub(crate) mod fixtures {
         bytes
     }
 
+    /// `name` may carry block state properties: `minecraft:id[key=value,...]`.
     fn palette_state(name: &str) -> NbtCompound {
         let mut state = NbtCompound::new();
-        state.insert("Name", name.to_string());
+        let (id, properties) = name
+            .strip_suffix(']')
+            .and_then(|name| name.split_once('['))
+            .unwrap_or((name, ""));
+        state.insert("Name", id.to_string());
+        if !properties.is_empty() {
+            let mut compound = NbtCompound::new();
+            for property in properties.split(',') {
+                let (key, value) = property.split_once('=').expect("key=value property");
+                compound.insert(key, value.to_string());
+            }
+            state.insert("Properties", compound);
+        }
         state
     }
 
