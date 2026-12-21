@@ -53,7 +53,8 @@ pub struct MeshPart {
     pub alpha_mode: u32,
     pub texture_index: u32,
     /// Column boundary owned by this blend part; `None` for normal geometry.
-    /// Cut parts hold one four-vertex quad per boundary cell.
+    /// Cut parts are independent four-vertex quads, each covering one
+    /// boundary cell. A fluid cell has two: its front and its back face.
     pub cut_side: CutSide,
     pub cut_group: CutGroup,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,

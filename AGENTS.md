@@ -88,5 +88,15 @@ There is no Node.js tooling; every task is a cargo command.
   descriptor LRU load on demand and refresh when length or mtime changes.
   Entity MCA files are not joined yet, and new region files are not discovered
   mid-session, so preview a world while it is closed in Minecraft.
+- `RegionSession::open_columns` meshes each request as a full-height column
+  band (`COLUMN_LAYERS`), so either neighbour column may be absent. The main
+  mesh keeps the full halo for culling and ambient occlusion but drops every
+  face on a column cut. A second mesh of only the edge blocks supplies those
+  faces against a context of the edge blocks plus the fluid beyond each cut.
+  A waterlogged neighbour contributes only its water. Fluid sides culled
+  against the same fluid come back as walls. Blended cut faces are split into
+  one quad per edge cell (front and back for fluids) and tagged with
+  `CutSide`/`CutGroup`. Hosts hide a cell when the resident neighbour has the
+  same group on the opposite side.
 - `panic = "unwind"` is required: hosts recover from a panic in this crate, so a
   malformed schematic must not terminate their process or poison a cached pack.
