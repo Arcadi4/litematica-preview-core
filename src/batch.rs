@@ -227,7 +227,9 @@ impl BatchPacker {
                 stats.add_layer(&tagged.layer)?;
             }
         }
-        let (min, max, vertex_count, index_count, part_count) = stats.finish();
+        let (min, max) = stats.bounds();
+        let (vertex_count, index_count, part_count) =
+            (stats.vertex_count, stats.index_count, stats.part_count);
         let extent: [f32; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
         if extent.iter().any(|value| !value.is_finite()) {
             return Err(INVALID.into());
@@ -442,24 +444,13 @@ impl PackStats {
         Ok(())
     }
 
-    fn finish(&self) -> ([f32; 3], [f32; 3], usize, usize, usize) {
-        let min = if self.part_count == 0 {
-            [0.0; 3]
+    /// Geometry bounds, or the origin when nothing was added.
+    fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        if self.part_count == 0 {
+            ([0.0; 3], [0.0; 3])
         } else {
-            self.min
-        };
-        let max = if self.part_count == 0 {
-            [0.0; 3]
-        } else {
-            self.max
-        };
-        (
-            min,
-            max,
-            self.vertex_count,
-            self.index_count,
-            self.part_count,
-        )
+            (self.min, self.max)
+        }
     }
 }
 
