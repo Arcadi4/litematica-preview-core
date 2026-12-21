@@ -1109,6 +1109,18 @@ mod tests {
     }
 
     #[test]
+    fn lava_cut_against_lava_stays_opaque_like_an_exposed_wall() {
+        if pack().is_none() {
+            return;
+        }
+        let edge = [([15, 0, 2], "minecraft:lava")];
+        let exposed = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:stone")], "lava-stone");
+        let joined = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:lava")], "lava-lava");
+        assert_eq!(joined.info.triangle_count, exposed.info.triangle_count);
+        assert!(joined.parts.iter().all(|part| part.alpha_mode == 0));
+    }
+
+    #[test]
     fn water_column_cut_against_solid_keeps_its_water_group() {
         let Some(pack) = pack() else { return };
         let directory = temp_dir("water-cut-group");
