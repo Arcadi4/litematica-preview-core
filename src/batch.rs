@@ -11,39 +11,36 @@ pub const VERTEX_STRIDE: usize = 24;
 const INVALID: &str = "The mesher produced invalid or oversized geometry.";
 
 /// Which horizontal column boundary a geometry part lies on.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CutSide {
     #[default]
-    None = 0,
-    NegX = 1,
-    PosX = 2,
-    NegZ = 3,
-    PosZ = 4,
+    None,
+    NegX,
+    PosX,
+    NegZ,
+    PosZ,
 }
 
 /// Same-type culling class for a translucent or fluid cut face. Parts in the
 /// same group meet without a visible face only while both columns are resident.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CutGroup {
     #[default]
-    None = 0,
-    Water = 1,
-    Lava = 2,
-    Glass = 3,
-    StainedGlass = 4,
-    TintedGlass = 5,
-    Ice = 6,
-    PackedIce = 7,
-    BlueIce = 8,
-    FrostedIce = 9,
-    SlimeBlock = 10,
-    HoneyBlock = 11,
+    None,
+    Water,
+    Lava,
+    Glass,
+    StainedGlass,
+    TintedGlass,
+    Ice,
+    PackedIce,
+    BlueIce,
+    FrostedIce,
+    SlimeBlock,
+    HoneyBlock,
 }
 
 /// A draw into a batch's packed geometry. Offsets are measured in bytes.
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MeshPart {
     pub vertex_offset: usize,

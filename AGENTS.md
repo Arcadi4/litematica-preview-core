@@ -51,8 +51,6 @@ There is no Node.js tooling; every task is a cargo command.
   geometry spans more than 256 blocks along any axis. Consumers use
   `vertex_stride`; origin/extent always describe actual geometry, even when
   the float layout needs an identity shader transform.
-- `MeshPart` is `repr(C)` because the native host borrows its descriptors through
-  the C ABI. Keep field order and integer widths stable with that host's header.
 - Texture IDs are stream-wide; publish RGBA pixels only on first use and retain
   identity rather than image bytes. Atlas zero clamps without mipmaps; greedy
   textures repeat and can generate mipmaps.
