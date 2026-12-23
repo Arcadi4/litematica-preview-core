@@ -188,6 +188,12 @@ pub(crate) fn lz4_java_block_stream_decompress(
     Ok(out)
 }
 
+pub(crate) fn zlib(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data)?;
+    encoder.finish()
+}
+
 /// Rebuild a region with every LZ4 chunk record re-emitted as zlib.
 ///
 /// Compression types 1-3 are copied verbatim. Records that cannot be read or
@@ -230,11 +236,7 @@ fn transcode_lz4_chunks(data: &[u8], budget: usize) -> Option<Vec<u8>> {
                 let Ok(decompressed) = lz4_java_block_stream_decompress(payload, budget) else {
                     continue;
                 };
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-                if encoder.write_all(&decompressed).is_err() {
-                    continue;
-                }
-                let Ok(compressed) = encoder.finish() else {
+                let Ok(compressed) = zlib(&decompressed) else {
                     continue;
                 };
                 if 5 + compressed.len() > MAX_RECORD_BYTES {
@@ -582,11 +584,11 @@ fn select_preview_chunks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Independent vanilla-compatible framing for exercising the decoder.
-    fn frame_lz4_java_stream(payload: &[u8], block_size: usize, method: u8) -> Vec<u8> {
+    pub(crate) fn frame_lz4_java_stream(payload: &[u8], block_size: usize, method: u8) -> Vec<u8> {
         let mut out = Vec::new();
         for chunk in payload.chunks(block_size.max(1)) {
             out.extend_from_slice(b"LZ4Block");
