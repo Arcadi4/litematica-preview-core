@@ -607,7 +607,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "litematica-preview-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "image",
