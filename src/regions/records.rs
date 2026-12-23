@@ -16,6 +16,8 @@ use nucleation::formats::anvil::ChunkData;
 
 /// Anvil sector size; every record and the location table align to it.
 pub(crate) const SECTOR_BYTES: usize = 4096;
+/// Largest record length nucleation's `RegionReader` accepts, compressed or not.
+const MAX_RECORD_LENGTH: usize = 255 * SECTOR_BYTES - 4;
 
 #[derive(Clone, Copy)]
 struct Location {
@@ -176,8 +178,7 @@ impl RegionFiles {
         self.open.back_mut().map(|(_, file)| file)
     }
 
-    /// Return a record as it would appear in an uncompressed Anvil image: a
-    /// big-endian length prefix and compression type 3.
+    /// Returns a record that nucleation can parse; see [`reframe_record`].
     fn read_record(
         &mut self,
         chunk: (i32, i32),
@@ -210,7 +211,7 @@ impl RegionFiles {
                 Ok(record) if record.payload.is_empty() => return Ok(None),
                 Ok(record) => {
                     let max_decompressed = self.max_decompressed;
-                    return decompress_record(
+                    return reframe_record(
                         record.compression,
                         &record.payload,
                         chunk,
@@ -346,9 +347,13 @@ fn parse_region_coords(path: &PathBuf) -> Option<(i32, i32)> {
     parts.next().is_none().then_some((x, z))
 }
 
-// Workaround: nucleation keeps chunk NBT parsing private, so records are
-// reframed as an uncompressed Anvil image and parsed through `RegionReader`.
-fn decompress_record(
+/// Frames a chunk as an Anvil record: a big-endian length prefix, a compression byte and the
+/// payload. The chunk must decompress within `max_decompressed`.
+///
+/// Workaround: nucleation keeps chunk NBT parsing private, so records go through its
+/// `RegionReader`, which caps the length of a record. A chunk that only fits compressed stays
+/// compressed; the others are framed uncompressed so they are inflated once.
+fn reframe_record(
     compression: u8,
     payload: &[u8],
     chunk: (i32, i32),
@@ -398,12 +403,22 @@ fn decompress_record(
             chunk.0, chunk.1
         ));
     }
-    let length = u32::try_from(out.len() + 1)
+    let recompressed;
+    let (compression, payload) = if out.len() < MAX_RECORD_LENGTH {
+        (3, out.as_slice())
+    } else if compression == 4 {
+        // nucleation does not read LZ4.
+        recompressed = crate::decode::mca::zlib(&out).map_err(error)?;
+        (2, recompressed.as_slice())
+    } else {
+        (compression, payload)
+    };
+    let length = u32::try_from(payload.len() + 1)
         .map_err(|_| format!("Chunk ({}, {}) is too large.", chunk.0, chunk.1))?;
-    let mut record = Vec::with_capacity(5 + out.len());
+    let mut record = Vec::with_capacity(5 + payload.len());
     record.extend_from_slice(&length.to_be_bytes());
-    record.push(3);
-    record.extend_from_slice(&out);
+    record.push(compression);
+    record.extend_from_slice(payload);
     Ok(record)
 }
 
@@ -583,6 +598,37 @@ mod tests {
         assert_eq!((first.x, first.z), (31, 0));
         assert_eq!((second.x, second.z), (32, 0));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_chunk_over_one_mebibyte_decompressed_is_read() {
+        let mut nbt = chunk_nbt(0, 0, &[([0, 0, 0], "minecraft:stone")]);
+        assert_eq!(nbt.pop(), Some(0), "the root compound ends the chunk");
+        let padding = 2 * 1024 * 1024;
+        nbt.extend_from_slice(&[7, 0, 3]);
+        nbt.extend_from_slice(b"pad");
+        nbt.extend_from_slice(&(padding as u32).to_be_bytes());
+        nbt.resize(nbt.len() + padding + 1, 0);
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, &nbt).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let lz4 = crate::decode::mca::tests::frame_lz4_java_stream(&nbt, 1 << 16, 0x20);
+        for (compression, payload) in [(1, gzip), (2, zlib(&nbt)), (4, lz4)] {
+            let directory = temp_dir("large");
+            let path = write_region(
+                &directory,
+                (0, 0),
+                &[((0, 0), record(compression, &payload))],
+            );
+            let (mut files, _) = RegionFiles::open(&[path], &Default::default());
+            let chunk = files
+                .read_chunk((0, 0), &|| Ok(()))
+                .unwrap_or_else(|error| panic!("compression {compression}: {error}"))
+                .expect("the chunk is present");
+            assert_eq!(chunk.sections.len(), 1, "compression {compression}");
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]

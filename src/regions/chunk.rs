@@ -170,19 +170,14 @@ pub(crate) fn parse_record(
         return Ok(None);
     }
     let sectors = record.len().div_ceil(SECTOR_BYTES);
-    let sectors = u8::try_from(sectors).map_err(|_| {
-        format!(
-            "Chunk ({}, {}) exceeds the region record sector limit.",
-            chunk.0, chunk.1
-        )
-    })?;
     let index = (local_z * 32 + local_x) as usize;
     let mut image = vec![0u8; 2 * SECTOR_BYTES];
     let entry = index * 4;
     image[entry..entry + 3].copy_from_slice(&2u32.to_be_bytes()[1..4]);
-    image[entry + 3] = sectors;
+    // The reader only needs a count above zero, and rejects oversized records by their length.
+    image[entry + 3] = sectors.min(255) as u8;
     image.extend_from_slice(&record);
-    image.resize(2 * SECTOR_BYTES + sectors as usize * SECTOR_BYTES, 0);
+    image.resize(2 * SECTOR_BYTES + sectors * SECTOR_BYTES, 0);
     let mut reader = RegionReader::new(Cursor::new(image), region.0, region.1)
         .map_err(|error| format!("region image: {error}"))?;
     let parsed = reader.read_chunk(chunk.0, chunk.1).map_err(|error| {
@@ -329,6 +324,16 @@ fn entity_instance(
 mod tests {
     use super::*;
     use crate::regions::records::fixtures::{chunk_nbt, zlib_record};
+
+    #[test]
+    fn an_oversized_record_reports_the_readers_error() {
+        let record = crate::regions::records::fixtures::record(3, &vec![0; 2 << 20]);
+        let error = parse_record(record, (0, 0), (2, 3)).err().unwrap();
+        assert!(
+            error.starts_with("Chunk (2, 3) ") && error.contains("MCA sector limit"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn a_chunk_decodes_into_absolute_sections() {
