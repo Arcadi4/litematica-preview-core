@@ -1327,6 +1327,43 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_with_an_impossible_length_is_skipped_and_the_world_stays_open() {
+        let Some(pack) = pack() else {
+            return;
+        };
+        for (tag, item) in [(7, None), (9, Some(10)), (11, None), (12, None)] {
+            for length in [-1i32, i32::MAX] {
+                let mut nbt = chunk_nbt(0, 0, &[([0, 0, 0], "minecraft:stone")]);
+                nbt.pop();
+                nbt.extend([tag, 0, 1, b'x']);
+                nbt.extend(item);
+                nbt.extend(length.to_be_bytes());
+                nbt.push(0);
+                let region = RegionSource::Memory {
+                    region: (0, 0),
+                    bytes: region_bytes(&[
+                        ((0, 0), zlib_record(&nbt)),
+                        ((1, 0), stone_chunk(1, 0)),
+                    ])
+                    .into(),
+                };
+                let mut session =
+                    RegionSession::open([region], &pack, atlas(&pack), options(16), &|| Ok(()))
+                        .unwrap();
+                session.set_requests(&[(0, 0, 0), (1, 0, 0)]);
+                let steps = [(); 2].map(|()| session.step(&|| Ok(())).unwrap());
+                assert!(
+                    matches!(steps, [RegionStep::Empty(_), RegionStep::Batch(_)]),
+                    "tag {tag}, length {length}"
+                );
+                let warnings = session.take_warnings();
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(warnings[0].starts_with("Chunk (0, 0) could not be read and is empty"));
+            }
+        }
+    }
+
+    #[test]
     fn the_column_cache_is_bounded_and_a_re_request_re_decodes() {
         let Some(pack) = pack() else {
             return;

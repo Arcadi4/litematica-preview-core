@@ -11,9 +11,11 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use super::chunk::parse_record;
+use crate::decode::bounded_nbt::validate_nbt;
 use flate2::read::{GzDecoder, ZlibDecoder};
 #[cfg(test)]
 use nucleation::formats::anvil::ChunkData;
+use nucleation::formats::limits::DecodeLimits;
 
 /// Anvil sector size; every record and the location table align to it.
 pub(crate) const SECTOR_BYTES: usize = 4096;
@@ -114,8 +116,7 @@ pub(crate) struct RegionFiles {
     meta: HashMap<(i32, i32), Cached>,
     open: VecDeque<((i32, i32), Reader)>,
     warnings: Vec<String>,
-    max_input: usize,
-    max_decompressed: usize,
+    limits: DecodeLimits,
 }
 
 const OPEN_FILES: usize = 8;
@@ -125,7 +126,7 @@ impl RegionFiles {
     /// reported when first used.
     pub(crate) fn open(
         sources: impl IntoIterator<Item = impl Into<RegionSource>>,
-        limits: &nucleation::formats::limits::DecodeLimits,
+        limits: &DecodeLimits,
     ) -> (Self, Vec<String>) {
         let mut indexed = HashMap::new();
         let mut warnings = Vec::new();
@@ -147,8 +148,7 @@ impl RegionFiles {
                 meta: HashMap::new(),
                 open: VecDeque::new(),
                 warnings: Vec::new(),
-                max_input: limits.max_input_bytes,
-                max_decompressed: limits.max_decompressed_bytes,
+                limits: limits.clone(),
             },
             warnings,
         )
@@ -269,7 +269,7 @@ impl RegionFiles {
             let Some(location) = self.meta_for(region).and_then(|meta| meta.entries[index]) else {
                 return Ok(None);
             };
-            let max_input = self.max_input;
+            let max_input = self.limits.max_input_bytes;
             let len = self.meta_for(region).map(|meta| meta.len).unwrap_or(0);
             let Some(file) = self.file_for(region) else {
                 return Ok(None);
@@ -283,12 +283,11 @@ impl RegionFiles {
                 }
                 Ok(record) if record.payload.is_empty() => return Ok(None),
                 Ok(record) => {
-                    let max_decompressed = self.max_decompressed;
                     return reframe_record(
                         record.compression,
                         &record.payload,
                         chunk,
-                        max_decompressed,
+                        &self.limits,
                     )
                     .map(Some);
                 }
@@ -422,7 +421,7 @@ fn parse_region_coords(path: &PathBuf) -> Option<(i32, i32)> {
 }
 
 /// Frames a chunk as an Anvil record: a big-endian length prefix, a compression byte and the
-/// payload. The chunk must decompress within `max_decompressed`.
+/// payload. The chunk must decompress to valid NBT within `limits`.
 ///
 /// Workaround: nucleation keeps chunk NBT parsing private, so records go through its
 /// `RegionReader`, which caps the length of a record. A chunk that only fits compressed stays
@@ -431,8 +430,9 @@ fn reframe_record(
     compression: u8,
     payload: &[u8],
     chunk: (i32, i32),
-    max_decompressed: usize,
+    limits: &DecodeLimits,
 ) -> Result<Vec<u8>, String> {
+    let max_decompressed = limits.max_decompressed_bytes;
     let mut out = Vec::new();
     let limit = max_decompressed as u64;
     let error = |error: std::io::Error| {
@@ -477,6 +477,8 @@ fn reframe_record(
             chunk.0, chunk.1
         ));
     }
+    validate_nbt(&out, limits)
+        .map_err(|error| format!("Chunk ({}, {}) is damaged: {error}.", chunk.0, chunk.1))?;
     let recompressed;
     let (compression, payload) = if out.len() < MAX_RECORD_LENGTH {
         (3, out.as_slice())
@@ -713,7 +715,7 @@ mod tests {
             (0, 0),
             &[((0, 0), zlib_record(&vec![0u8; 1 << 20]))],
         );
-        let limits = nucleation::formats::limits::DecodeLimits {
+        let limits = DecodeLimits {
             max_decompressed_bytes: 1_024,
             ..Default::default()
         };

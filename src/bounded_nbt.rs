@@ -64,7 +64,7 @@ fn raw_root(data: &[u8], limits: &DecodeLimits) -> Result<NbtCompound, String> {
 }
 
 /// Validate NBT structure and declared bounds before `quartz_nbt` can allocate from unchecked lengths.
-fn validate_nbt(bytes: &[u8], limits: &DecodeLimits) -> Result<(), &'static str> {
+pub(crate) fn validate_nbt(bytes: &[u8], limits: &DecodeLimits) -> Result<(), &'static str> {
     struct Scan<'a> {
         rest: &'a [u8],
         limits: &'a DecodeLimits,

@@ -17,7 +17,7 @@ use regex::Regex;
 use crate::meshing::CompactBlocks;
 
 #[path = "bounded_nbt.rs"]
-mod bounded_nbt;
+pub(crate) mod bounded_nbt;
 #[path = "litematic.rs"]
 mod litematic;
 #[path = "mca.rs"]
