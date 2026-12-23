@@ -1,6 +1,6 @@
 [package]
 name = "litematica-preview-core"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.100"
 description = "Bounded Minecraft schematic decoding and streaming mesh generation"
@@ -23,7 +23,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-nucleation = { version = "0.20", features = ["meshing"] }
+nucleation = { version = "0.22", features = ["meshing"] }
 schematic-mesher = "0.2"
 quartz_nbt = { version = "0.2", features = ["preserve_order"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
