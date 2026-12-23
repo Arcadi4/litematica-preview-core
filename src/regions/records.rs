@@ -5,8 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(test)]
 use super::chunk::parse_record;
@@ -18,6 +19,76 @@ use nucleation::formats::anvil::ChunkData;
 pub(crate) const SECTOR_BYTES: usize = 4096;
 /// Largest record length nucleation's `RegionReader` accepts, compressed or not.
 const MAX_RECORD_LENGTH: usize = 255 * SECTOR_BYTES - 4;
+
+/// One region for a [`RegionSession`](super::RegionSession).
+#[derive(Clone, Debug)]
+pub enum RegionSource {
+    /// An `r.<x>.<z>.mca` file, opened on demand.
+    File(PathBuf),
+    /// The contents of the file for `region`.
+    Memory {
+        region: (i32, i32),
+        bytes: Arc<[u8]>,
+    },
+}
+
+impl From<PathBuf> for RegionSource {
+    fn from(path: PathBuf) -> Self {
+        Self::File(path)
+    }
+}
+
+impl From<&PathBuf> for RegionSource {
+    fn from(path: &PathBuf) -> Self {
+        Self::File(path.clone())
+    }
+}
+
+impl RegionSource {
+    fn region(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::File(path) => parse_region_coords(path),
+            Self::Memory { region, .. } => Some(*region),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::File(path) => format!("{path:?}"),
+            Self::Memory { region: (x, z), .. } => format!("r.{x}.{z}.mca"),
+        }
+    }
+
+    fn open(&self) -> std::io::Result<Reader> {
+        Ok(match self {
+            Self::File(path) => Reader::File(File::open(path)?),
+            Self::Memory { bytes, .. } => Reader::Memory(Cursor::new(Arc::clone(bytes))),
+        })
+    }
+}
+
+enum Reader {
+    File(File),
+    Memory(Cursor<Arc<[u8]>>),
+}
+
+impl Read for Reader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buffer),
+            Self::Memory(bytes) => bytes.read(buffer),
+        }
+    }
+}
+
+impl Seek for Reader {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(position),
+            Self::Memory(bytes) => bytes.seek(position),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Location {
@@ -36,12 +107,12 @@ enum Cached {
     Failed,
 }
 
-/// Every region path, with headers and open files loaded on demand. Large
+/// Every region, with headers and open files loaded on demand. Large
 /// worlds never hold one descriptor per region.
 pub(crate) struct RegionFiles {
-    paths: HashMap<(i32, i32), PathBuf>,
+    sources: HashMap<(i32, i32), RegionSource>,
     meta: HashMap<(i32, i32), Cached>,
-    open: VecDeque<((i32, i32), File)>,
+    open: VecDeque<((i32, i32), Reader)>,
     warnings: Vec<String>,
     max_input: usize,
     max_decompressed: usize,
@@ -50,27 +121,29 @@ pub(crate) struct RegionFiles {
 const OPEN_FILES: usize = 8;
 
 impl RegionFiles {
-    /// Indexes paths without opening them. Unreadable files and malformed
-    /// names are only reported when first used.
+    /// Indexes regions without opening them. Unreadable files are only
+    /// reported when first used.
     pub(crate) fn open(
-        paths: &[PathBuf],
+        sources: impl IntoIterator<Item = impl Into<RegionSource>>,
         limits: &nucleation::formats::limits::DecodeLimits,
     ) -> (Self, Vec<String>) {
         let mut indexed = HashMap::new();
         let mut warnings = Vec::new();
-        for path in paths {
-            match parse_region_coords(path) {
+        for source in sources {
+            let source = source.into();
+            match source.region() {
                 Some(region) => {
-                    indexed.insert(region, path.clone());
+                    indexed.insert(region, source);
                 }
                 None => warnings.push(format!(
-                    "Region file {path:?} does not use an r.<x>.<z>.mca name and was skipped."
+                    "Region file {} does not use an r.<x>.<z>.mca name and was skipped.",
+                    source.name()
                 )),
             }
         }
         (
             Self {
-                paths: indexed,
+                sources: indexed,
                 meta: HashMap::new(),
                 open: VecDeque::new(),
                 warnings: Vec::new(),
@@ -82,7 +155,7 @@ impl RegionFiles {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.sources.is_empty()
     }
 
     pub(crate) fn take_warnings(&mut self) -> Vec<String> {
@@ -139,8 +212,7 @@ impl RegionFiles {
 
     fn meta_for(&mut self, region: (i32, i32)) -> Option<&Meta> {
         if !self.meta.contains_key(&region) {
-            let path = self.paths.get(&region)?.clone();
-            let loaded = match open_meta(&path) {
+            let loaded = match open_meta(self.sources.get(&region)?) {
                 Ok(meta) => Cached::Loaded(meta),
                 Err(error) => {
                     self.warnings.push(error);
@@ -155,18 +227,19 @@ impl RegionFiles {
         }
     }
 
-    fn file_for(&mut self, region: (i32, i32)) -> Option<&mut File> {
+    fn file_for(&mut self, region: (i32, i32)) -> Option<&mut Reader> {
         if let Some(index) = self.open.iter().position(|(key, _)| *key == region) {
             let entry = self.open.remove(index).expect("index came from the LRU");
             self.open.push_back(entry);
             return self.open.back_mut().map(|(_, file)| file);
         }
-        let path = self.paths.get(&region)?.clone();
-        let file = match File::open(&path) {
+        let source = self.sources.get(&region)?;
+        let file = match source.open() {
             Ok(file) => file,
             Err(error) => {
                 self.warnings.push(format!(
-                    "Region file {path:?} could not be opened: {error}."
+                    "Region file {} could not be opened: {error}.",
+                    source.name()
                 ));
                 return None;
             }
@@ -186,7 +259,7 @@ impl RegionFiles {
     ) -> Result<Option<Vec<u8>>, String> {
         current()?;
         let region = region_of(chunk);
-        if !self.paths.contains_key(&region) {
+        if !self.sources.contains_key(&region) {
             return Ok(None);
         }
         let Some(index) = local_index(chunk) else {
@@ -238,7 +311,7 @@ struct RawRecord {
 }
 
 fn read_location(
-    file: &mut File,
+    file: &mut Reader,
     location: Location,
     max_input: usize,
     len: u64,
@@ -298,17 +371,18 @@ fn read_location(
     })
 }
 
-fn open_meta(path: &PathBuf) -> Result<Meta, String> {
-    let mut file = File::open(path)
-        .map_err(|error| format!("Region file {path:?} could not be opened: {error}."))?;
+fn open_meta(source: &RegionSource) -> Result<Meta, String> {
+    let name = source.name();
+    let mut file = source
+        .open()
+        .map_err(|error| format!("Region file {name} could not be opened: {error}."))?;
     let len = file
-        .metadata()
-        .map_err(|error| format!("Region file {path:?} could not be inspected: {error}."))?
-        .len();
+        .seek(SeekFrom::End(0))
+        .and_then(|len| file.rewind().map(|()| len))
+        .map_err(|error| format!("Region file {name} could not be inspected: {error}."))?;
     let mut header = [0u8; 2 * SECTOR_BYTES];
-    file.read_exact(&mut header).map_err(|error| {
-        format!("Region file {path:?} is not a readable Anvil region: {error}.")
-    })?;
+    file.read_exact(&mut header)
+        .map_err(|error| format!("Region file {name} is not a readable Anvil region: {error}."))?;
     let mut entries = Vec::with_capacity(1024);
     for index in 0..1024 {
         let entry = index * 4;
@@ -647,6 +721,37 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let error = files.read_chunk((0, 0), &|| Ok(())).unwrap_err();
         assert!(error.contains("decompressed"), "{error}");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn regions_in_memory_load_beside_files() {
+        let stone = |cx| {
+            let nbt = chunk_nbt(cx, 0, &[([0, 0, 0], "minecraft:stone")]);
+            [((cx, 0), zlib_record(&nbt))]
+        };
+        let directory = temp_dir("memory");
+        let file = write_region(&directory, (0, 0), &stone(0));
+        let memory = RegionSource::Memory {
+            region: (1, 0),
+            bytes: region_bytes(&stone(32)).into(),
+        };
+        let truncated = RegionSource::Memory {
+            region: (2, 0),
+            bytes: vec![0; 100].into(),
+        };
+        let (mut files, warnings) =
+            RegionFiles::open([file.into(), memory, truncated], &Default::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for cx in [0, 32] {
+            let chunk = files.read_chunk((cx, 0), &|| Ok(())).unwrap().unwrap();
+            assert_eq!((chunk.x, chunk.z), (cx, 0));
+        }
+        assert!(!files.contains((33, 0)));
+        assert!(!files.contains((64, 0)));
+        let warnings = files.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("r.2.0.mca"), "{warnings:?}");
         let _ = std::fs::remove_dir_all(directory);
     }
 

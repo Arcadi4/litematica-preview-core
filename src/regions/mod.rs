@@ -12,4 +12,5 @@ mod records;
 mod session;
 
 pub use atlas::PackAtlas;
+pub use records::RegionSource;
 pub use session::{RegionSession, RegionSessionOptions, RegionStep};

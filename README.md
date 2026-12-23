@@ -81,6 +81,7 @@ session.release(&[(0, 0, 0)]);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+Regions are usually paths. Pass `RegionSource::Memory` for data that is not on disk.
 The session parses `r.<x>.<z>.mca` names itself; other paths and unreadable
 region files are skipped and reported through `take_warnings`, and a corrupt
 peer never fails the stream. Region headers and file descriptors are loaded on

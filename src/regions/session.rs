@@ -1,7 +1,6 @@
 //! Incremental region sessions over a set of Anvil region files.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 
 use nucleation::formats::anvil::ChunkData;
 use nucleation::formats::limits::DecodeLimits;
@@ -15,7 +14,7 @@ use crate::{DecodeFailure, MeshBatch, PreviewInfo, PreviewOptions, Texture};
 use super::atlas::PackAtlas;
 use super::chunk::{self, DecodedChunk, SessionPalette};
 use super::mesh::{self, MeshChunkView};
-use super::records::RegionFiles;
+use super::records::{RegionFiles, RegionSource};
 
 type ChunkCoord = (i32, i32, i32);
 type SourceChunk = (i32, i32);
@@ -49,7 +48,8 @@ struct MeshEntry {
     layers: Option<(i32, i32)>,
 }
 
-/// A streaming preview over a set of `r.<x>.<z>.mca` region files.
+/// A streaming preview over a set of Anvil regions, read from `r.<x>.<z>.mca` files or
+/// from memory; see [`RegionSource`].
 pub struct RegionSession<'a> {
     pack: &'a ResourcePackSource,
     records: RegionFiles,
@@ -91,7 +91,7 @@ pub struct RegionSession<'a> {
 
 impl<'a> RegionSession<'a> {
     pub fn open(
-        paths: &[PathBuf],
+        regions: impl IntoIterator<Item = impl Into<RegionSource>>,
         pack: &'a ResourcePackSource,
         mut atlas: PackAtlas,
         options: RegionSessionOptions,
@@ -108,7 +108,7 @@ impl<'a> RegionSession<'a> {
             .ok_or_else(|| DecodeFailure::Format("Region previews require chunking.".into()))?
             as i32;
         current().map_err(DecodeFailure::Format)?;
-        let (records, warnings) = RegionFiles::open(paths, &options.limits);
+        let (records, warnings) = RegionFiles::open(regions, &options.limits);
         if records.is_empty() {
             return Err(DecodeFailure::Format(format!(
                 "No region files could be read. {}",
@@ -164,13 +164,13 @@ impl<'a> RegionSession<'a> {
     /// Y coordinates select equally tall bands for extended worlds.
     /// Solid cut faces stay closed while fluids join across column edges.
     pub fn open_columns(
-        paths: &[PathBuf],
+        regions: impl IntoIterator<Item = impl Into<RegionSource>>,
         pack: &'a ResourcePackSource,
         atlas: PackAtlas,
         options: RegionSessionOptions,
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, DecodeFailure> {
-        let mut session = Self::open(paths, pack, atlas, options, current)?;
+        let mut session = Self::open(regions, pack, atlas, options, current)?;
         session.independent_columns = true;
         Ok(session)
     }
@@ -798,6 +798,8 @@ fn max_each(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use nucleation::BlockState;
     use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
