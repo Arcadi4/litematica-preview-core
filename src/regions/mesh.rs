@@ -70,6 +70,7 @@ pub(crate) fn mesh_chunk(
         bounds,
         alias_missing_refs: true,
         font: atlas.font.as_ref(),
+        shading: None,
     };
     let mut prepared = if view.column_cuts {
         builder::mesh_columns(params, view.caps)?

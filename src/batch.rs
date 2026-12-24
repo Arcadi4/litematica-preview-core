@@ -7,11 +7,14 @@ use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::resource_pack::TextureData;
 use schematic_mesher::{BoundingBox, ResourcePack, TextureAtlas};
 
+use crate::shading::{Attributes, PartClass, SHADER_VERTEX_STRIDE};
 use crate::{PreviewInfo, meshing::font};
 
 /// UNORM16x4 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
 /// All multibyte values are little-endian; each part starts on a 4-byte boundary.
 pub const VERTEX_STRIDE: usize = 24;
+/// The compact layout with float3 positions.
+const WIDE_VERTEX_STRIDE: usize = 28;
 const INVALID: &str = "The mesher produced invalid or oversized geometry.";
 
 /// Which horizontal column boundary a geometry part lies on.
@@ -43,7 +46,7 @@ pub enum CutGroup {
     HoneyBlock,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Liquid {
     Water,
     Lava,
@@ -80,6 +83,9 @@ pub struct MeshPart {
     pub liquid: Option<Liquid>,
     /// Hidden top faces. Draw only the layers a cut exposes; see [`MeshBatch::caps`].
     pub cap: bool,
+    /// What produced the part. Batches without shader attributes report
+    /// everything as terrain.
+    pub class: PartClass,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,
     /// the same space as the batch `origin`/`extent` convention.
     pub min: [f32; 3],
@@ -103,6 +109,8 @@ pub struct MeshBatch {
     pub geometry: Vec<u8>,
     /// 24: UNORM16x4 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
     /// 28: float3 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
+    /// 44: the compact layout followed by shader attributes; see
+    /// [`SHADER_VERTEX_STRIDE`].
     pub vertex_stride: u32,
     pub parts: Vec<MeshPart>,
     /// Sorted by part and layer. All cap parts follow the ordinary geometry in storage; see
@@ -150,6 +158,9 @@ impl MeshBatch {
 /// One alpha-blended layer, optionally restricted to a column cut face.
 pub(crate) struct TaggedLayer {
     pub(crate) layer: MeshLayer,
+    /// One entry per vertex of `layer` in a shaded mesh, `None` in any other.
+    pub(crate) attributes: Option<Attributes>,
+    pub(crate) class: PartClass,
     pub(crate) cut_side: CutSide,
     pub(crate) cut_group: CutGroup,
     pub(crate) liquid: Option<Liquid>,
@@ -159,11 +170,21 @@ impl TaggedLayer {
     pub(crate) fn untagged(layer: MeshLayer) -> Self {
         Self {
             layer,
+            attributes: None,
+            class: PartClass::Terrain,
             cut_side: CutSide::None,
             cut_group: CutGroup::None,
             liquid: None,
         }
     }
+}
+
+/// One draw of a shaded mesh.
+pub(crate) struct ShadedPart {
+    pub(crate) tagged: TaggedLayer,
+    pub(crate) alpha_mode: u32,
+    /// Texture path of the font page this part samples instead of the atlas.
+    pub(crate) page: Option<String>,
 }
 
 pub(crate) struct PreparedMaterial {
@@ -214,6 +235,9 @@ pub(crate) struct PreparedMesh {
     pub(crate) atlas: TextureAtlas,
     pub(crate) bounds: BoundingBox,
     pub(crate) chunk_coord: Option<(i32, i32, i32)>,
+    /// The parts of a mesh with shader attributes, in drawing order. Every
+    /// layer above stays empty then.
+    pub(crate) shaded: Option<Vec<ShadedPart>>,
 }
 
 #[cfg(test)]
@@ -233,11 +257,27 @@ impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
             atlas: output.atlas,
             bounds: output.bounds,
             chunk_coord: output.chunk_coord,
+            shaded: None,
         }
     }
 }
 
 impl PreparedMesh {
+    pub(crate) fn new(atlas: TextureAtlas, bounds: BoundingBox) -> Self {
+        Self {
+            opaque: MeshLayer::new(),
+            lava: MeshLayer::new(),
+            cutout: MeshLayer::new(),
+            transparent: Vec::new(),
+            greedy_materials: Vec::new(),
+            caps: Vec::new(),
+            atlas,
+            bounds,
+            chunk_coord: None,
+            shaded: None,
+        }
+    }
+
     pub(crate) fn layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
         self.tagged_layers().map(|(layer, _)| layer)
     }
@@ -267,6 +307,11 @@ impl PreparedMesh {
                     .iter()
                     .map(move |tag| ((&tag.layer, texture, 2), tag.liquid)),
             )
+        }))
+        .chain(self.shaded.iter().flatten().map(|part| {
+            let texture = u32::from(part.page.is_some());
+            let tagged = &part.tagged;
+            ((&tagged.layer, texture, part.alpha_mode), tagged.liquid)
         }))
         .filter(|((layer, _, _), _)| !layer.indices.is_empty())
     }
@@ -363,11 +408,13 @@ impl BatchPacker {
         }
         // The pull API promises the fixed compact layout; the convenience
         // loader preserves wide unchunked geometry with float positions.
-        let vertex_stride = if extent
+        let vertex_stride = if mesh.shaded.is_some() {
+            SHADER_VERTEX_STRIDE
+        } else if extent
             .iter()
             .any(|&value| value > self.max_quantized_extent)
         {
-            28
+            WIDE_VERTEX_STRIDE
         } else {
             VERTEX_STRIDE
         };
@@ -423,6 +470,24 @@ impl BatchPacker {
         append_layer(&mut batch, TaggedLayer::untagged(mesh.cutout), 0, 1, false)?;
         for tagged in mesh.transparent {
             append_layer(&mut batch, tagged, 0, 2, false)?;
+        }
+        for part in mesh.shaded.into_iter().flatten() {
+            let texture_index = match part.page {
+                None => 0,
+                Some(path) => {
+                    let page = font::page(&path).ok_or(INVALID)?;
+                    self.texture(&mut batch, TextureKey::Block(path), false, || {
+                        Ok((font::SIDE, font::SIDE, font::pixels(page)))
+                    })?
+                }
+            };
+            append_layer(
+                &mut batch,
+                part.tagged,
+                texture_index,
+                part.alpha_mode,
+                false,
+            )?;
         }
         mesh.greedy_materials
             .sort_unstable_by(|a, b| a.texture_path.cmp(&b.texture_path));
@@ -639,6 +704,8 @@ fn append_layer(
 ) -> Result<(), String> {
     let TaggedLayer {
         layer,
+        attributes,
+        class,
         cut_side,
         cut_group,
         liquid,
@@ -676,7 +743,7 @@ fn append_layer(
             min[axis] = min[axis].min(*position);
             max[axis] = max[axis].max(*position);
         }
-        if batch.vertex_stride == VERTEX_STRIDE as u32 {
+        if batch.vertex_stride != WIDE_VERTEX_STRIDE as u32 {
             for (axis, scale) in scale.iter().enumerate() {
                 let delta = layer.positions[i][axis] - batch.origin[axis];
                 let normalized = if scale.is_finite() {
@@ -717,6 +784,9 @@ fn append_layer(
                 .geometry
                 .push((color.clamp(0.0, 1.0) * 255.0).round() as u8);
         }
+        if let Some(attributes) = &attributes {
+            attributes.write(i, &mut batch.geometry);
+        }
     }
     let index_offset = batch.geometry.len();
     let index_size = index_size(&layer);
@@ -742,6 +812,7 @@ fn append_layer(
         cut_group,
         liquid,
         cap,
+        class,
         min,
         max,
     });

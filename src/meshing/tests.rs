@@ -64,7 +64,7 @@ fn with_meshes<R>(
 ) -> R {
     let source =
         CompactBlocks::from_schematic(schematic, chunk_size, None, false, &|| Ok(())).unwrap();
-    let mut meshes = ChunkMeshes::from_source(&source, pack, config, &|| Ok(())).unwrap();
+    let mut meshes = ChunkMeshes::from_source(&source, pack, config, None, &|| Ok(())).unwrap();
     inspect(&mut meshes)
 }
 
@@ -555,7 +555,7 @@ fn unseparated_sources_keep_absolute_coordinates_beyond_the_packed_range() {
     expected.sort_unstable();
     assert_eq!(positions, expected);
     // The far block meshes at its true absolute coordinates.
-    let mesh = ChunkMeshes::from_source(&source, &pack, &config, &|| Ok(()))
+    let mesh = ChunkMeshes::from_source(&source, &pack, &config, None, &|| Ok(()))
         .unwrap()
         .next()
         .unwrap()
@@ -825,6 +825,7 @@ fn generated_texture_cannot_repack_an_already_shared_atlas() {
         bounds: BoundingBox::new([0.0; 3], [1.0; 3]),
         alias_missing_refs: false,
         font: None,
+        shading: None,
     });
     assert!(
         result.is_err(),
@@ -998,6 +999,7 @@ fn animated_block_texture_publishes_its_first_frame_pixels() {
         &source,
         &pack,
         &MeshConfig::new().with_greedy_meshing(false),
+        None,
         &|| Ok(()),
     )
     .unwrap();
@@ -1045,7 +1047,7 @@ fn decoded_source(bytes: &[u8]) -> CompactBlocks {
 fn block_geometry(source: &CompactBlocks, block: (i32, i32, i32)) -> Vec<[f32; 3]> {
     let pack = test_pack();
     let mut meshes =
-        ChunkMeshes::from_source(source, &pack, &MeshConfig::new(), &|| Ok(())).unwrap();
+        ChunkMeshes::from_source(source, &pack, &MeshConfig::new(), None, &|| Ok(())).unwrap();
     let offset = |position: &[f32; 3]| {
         [
             position[0] - block.0 as f32,

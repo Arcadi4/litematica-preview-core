@@ -1,0 +1,684 @@
+//! The opt-in vertex layout for shader packs and the rules that fill it.
+
+use schematic_mesher::{BlockPosition, MeshLayer};
+
+/// Bytes per vertex of a batch meshed with [`ShaderRules`], little-endian:
+///
+/// | offset | format | content |
+/// |---|---|---|
+/// | 0 | UNORM16x4 | position, as in [`VERTEX_STRIDE`](crate::VERTEX_STRIDE) vertices |
+/// | 8 | float2 | UV |
+/// | 16 | SNORM8x4 | normal |
+/// | 20 | UNORM8x4 | tint, free of ambient occlusion and light |
+/// | 24 | UNORM8x4 | block light, sky light, ambient occlusion (1 is open), 0 |
+/// | 28 | SNORM8x4 | tangent along +U; `cross(normal, tangent.xyz) * w` follows +V |
+/// | 32 | UNORM16x2 | centre of the UV rectangle the quad samples |
+/// | 36 | SINT8x4 | 64 * (block centre - vertex) clamped to ±127, then light emission 0..=15 |
+/// | 40 | SINT32 | ID from the rules |
+pub const SHADER_VERTEX_STRIDE: usize = 44;
+
+/// How a shader pack asks for a block to be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenderLayer {
+    Solid,
+    Cutout,
+    Translucent,
+}
+
+impl RenderLayer {
+    pub(crate) fn alpha_mode(self) -> u32 {
+        match self {
+            Self::Solid => 0,
+            Self::Cutout => 1,
+            Self::Translucent => 2,
+        }
+    }
+}
+
+/// What a shader pack says about one block state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRule {
+    /// -1 when the pack does not map the state.
+    pub id: i32,
+    /// Replaces the layer the block's textures select. Entity models such as
+    /// chests and signs keep their own layer.
+    pub layer: Option<RenderLayer>,
+}
+
+impl Default for BlockRule {
+    fn default() -> Self {
+        Self {
+            id: -1,
+            layer: None,
+        }
+    }
+}
+
+/// Maps blocks and entities to the numbers a shader pack knows them by. Asked
+/// once per distinct state, possibly from several threads.
+pub trait ShaderRules: Send + Sync {
+    /// `name` is namespaced and `properties` are sorted by key. The water of a
+    /// waterlogged block asks for `minecraft:water`.
+    fn block(&self, name: &str, properties: &[(&str, &str)]) -> BlockRule;
+    /// The ID of an entity, -1 when the pack does not map it. `name` is
+    /// namespaced.
+    fn entity(&self, name: &str) -> i32;
+}
+
+/// What produced a part's geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PartClass {
+    #[default]
+    Terrain,
+    /// Entity models of blocks, such as chests, beds and signs with their text.
+    BlockEntity,
+    Entity,
+}
+
+/// A mesh layer with one entry of every shader attribute per vertex.
+#[derive(Default)]
+pub(crate) struct ShaderLayer {
+    pub(crate) mesh: MeshLayer,
+    pub(crate) attributes: Attributes,
+}
+
+/// Bytes 24..44 of the shader layout, already quantized.
+#[derive(Default)]
+pub(crate) struct Attributes {
+    light: Vec<[u8; 4]>,
+    tangents: Vec<[i8; 4]>,
+    mid_uvs: Vec<[u16; 2]>,
+    mid_blocks: Vec<[i8; 4]>,
+    ids: Vec<i32>,
+}
+
+/// The block or entity a quad belongs to.
+#[derive(Clone, Copy)]
+pub(crate) struct QuadSource {
+    pub(crate) id: i32,
+    pub(crate) emission: u8,
+    pub(crate) cell: BlockPosition,
+    /// Middle of the block the model was drawn around.
+    pub(crate) centre: [f32; 3],
+}
+
+impl Attributes {
+    /// Appends four vertices. `light` holds block light, sky light and ambient
+    /// occlusion brightness per vertex, each in 0..=1.
+    pub(crate) fn push_quad(
+        &mut self,
+        positions: &[[f32; 3]; 4],
+        light: [[f32; 3]; 4],
+        source: &QuadSource,
+        surface: &Surface,
+    ) {
+        for (position, light) in positions.iter().zip(light) {
+            let [block, sky, occlusion] =
+                light.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [x, y, z] = std::array::from_fn(|axis| {
+                let distance = (source.centre[axis] - position[axis]) * 64.0;
+                distance.round().clamp(-127.0, 127.0) as i8
+            });
+            self.light.push([block, sky, occlusion, 0]);
+            self.tangents.push(surface.tangent);
+            self.mid_uvs.push(surface.mid_uv);
+            self.mid_blocks.push([x, y, z, source.emission as i8]);
+            self.ids.push(source.id);
+        }
+    }
+
+    pub(crate) fn write(&self, vertex: usize, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.light[vertex]);
+        bytes.extend_from_slice(&self.tangents[vertex].map(|value| value as u8));
+        for value in self.mid_uvs[vertex] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.mid_blocks[vertex].map(|value| value as u8));
+        bytes.extend_from_slice(&self.ids[vertex].to_le_bytes());
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.light.shrink_to_fit();
+        self.tangents.shrink_to_fit();
+        self.mid_uvs.shrink_to_fit();
+        self.mid_blocks.shrink_to_fit();
+        self.ids.shrink_to_fit();
+    }
+}
+
+/// How a quad's texture lies on it. Depends on neither position nor light, so
+/// one value serves every copy of a model quad.
+#[derive(Clone, Copy)]
+pub(crate) struct Surface {
+    tangent: [i8; 4],
+    mid_uv: [u16; 2],
+}
+
+impl Surface {
+    pub(crate) fn new(positions: &[[f32; 3]; 4], normal: [f32; 3], uvs: &[[f32; 2]; 4]) -> Self {
+        // Diagonals average opposite edges, so a quad that tapers to a triangle
+        // still has a frame.
+        let edge = |from: usize, to: usize| -> [f32; 3] {
+            std::array::from_fn(|axis| positions[to][axis] - positions[from][axis])
+        };
+        let turn = |from: usize, to: usize| [uvs[to][0] - uvs[from][0], uvs[to][1] - uvs[from][1]];
+        let (first, second) = (edge(0, 2), edge(1, 3));
+        let ([u1, v1], [u2, v2]) = (turn(0, 2), turn(1, 3));
+        let sign = if u1 * v2 < u2 * v1 { -1.0 } else { 1.0 };
+        let along_u = std::array::from_fn(|axis| (first[axis] * v2 - second[axis] * v1) * sign);
+        let along_v: [f32; 3] =
+            std::array::from_fn(|axis| (second[axis] * u1 - first[axis] * u2) * sign);
+        // A quad that samples a single texel has no U direction of its own.
+        let tangent =
+            unit(along_u)
+                .or_else(|| unit(edge(0, 1)))
+                .unwrap_or(if normal[0].abs() < 0.9 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                });
+        let mirrored = dot(cross(normal, tangent), along_v) < 0.0;
+        let [x, y, z] = tangent.map(|value| (value * 127.0).round() as i8);
+        let mid_uv = std::array::from_fn(|axis| {
+            let (low, high) = uvs
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), uv| {
+                    (low.min(uv[axis]), high.max(uv[axis]))
+                });
+            (((low + high) * 0.5).clamp(0.0, 1.0) * 65535.0).round() as u16
+        });
+        Self {
+            tangent: [x, y, z, if mirrored { -127 } else { 127 }],
+            mid_uv,
+        }
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit(vector: [f32; 3]) -> Option<[f32; 3]> {
+    let length = dot(vector, vector).sqrt();
+    (length > 0.0).then(|| vector.map(|value| value / length))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use nucleation::meshing::{MeshConfig, ResourcePackSource};
+    use nucleation::{BlockState, Entity, UniversalSchematic};
+    use schematic_mesher::resource_pack::{BlockModel, BlockstateDefinition, ModelVariant};
+    use schematic_mesher::{BoundingBox, types::Direction};
+
+    use super::*;
+    use crate::batch::BatchPacker;
+    use crate::meshing::{
+        self, ChunkMeshes, CompactBlocks, atlas,
+        builder::{self, MeshParams, Shading, StateMesher},
+        light::{LightGrid, SkyTops},
+    };
+    use crate::{CutGroup, CutSide, Liquid, MeshBatch, MeshPart};
+
+    const STONE: i32 = 1;
+    const GRASS: i32 = 2;
+    const WATER: i32 = 3;
+    const SLAB: i32 = 4;
+    const CHEST: i32 = 5;
+    const SIGN: i32 = 6;
+    const WIDE: i32 = 7;
+    const ARMOR_STAND: i32 = 70;
+
+    /// Maps the names above and moves stone to a layer.
+    struct Rules(Option<RenderLayer>);
+
+    impl ShaderRules for Rules {
+        fn block(&self, name: &str, _: &[(&str, &str)]) -> BlockRule {
+            let id = match name {
+                "minecraft:stone" => STONE,
+                "minecraft:grass_block" => GRASS,
+                "minecraft:water" => WATER,
+                "minecraft:oak_slab" => SLAB,
+                "minecraft:chest" => CHEST,
+                "minecraft:oak_sign" => SIGN,
+                "minecraft:wide" => WIDE,
+                _ => return BlockRule::default(),
+            };
+            BlockRule {
+                id,
+                layer: self.0.filter(|_| id == STONE),
+            }
+        }
+
+        fn entity(&self, name: &str) -> i32 {
+            if name == "minecraft:armor_stand" {
+                ARMOR_STAND
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// The shared test pack plus variations of its stone cube.
+    fn pack() -> ResourcePackSource {
+        let mut source = meshing::tests::test_pack();
+        let pack = source.pack_mut();
+        let cube = pack.get_model("minecraft:block/stone").unwrap().elements[0].clone();
+        let mut tinted = cube.clone();
+        for face in tinted.faces.values_mut() {
+            face.tintindex = 0;
+        }
+        let mut slab = cube.clone();
+        slab.to[1] = 8.0;
+        let mut wide = cube.clone();
+        (wide.from[0], wide.to[0]) = (-16.0, 32.0);
+        let mut turned = cube;
+        for (direction, face) in &mut turned.faces {
+            match direction {
+                Direction::North => face.rotation = 90,
+                Direction::South => face.uv = Some([16.0, 0.0, 0.0, 16.0]),
+                Direction::Up => face.uv = Some([0.0, 16.0, 16.0, 0.0]),
+                _ => {}
+            }
+        }
+        for (name, element) in [
+            ("grass_block", tinted),
+            ("oak_slab", slab),
+            ("wide", wide),
+            ("turned", turned),
+        ] {
+            let model = format!("block/{name}");
+            pack.add_model(
+                "minecraft",
+                &model,
+                BlockModel {
+                    elements: vec![element],
+                    ..BlockModel::default()
+                },
+            );
+            let variant = ModelVariant {
+                model,
+                x: 0,
+                y: 0,
+                uvlock: false,
+                weight: 1,
+            };
+            pack.add_blockstate(
+                "minecraft",
+                name,
+                BlockstateDefinition::Variants(HashMap::from([(String::new(), vec![variant])])),
+            );
+        }
+        source
+    }
+
+    fn build(blocks: &[(i32, i32, i32, BlockState)]) -> UniversalSchematic {
+        let mut schematic = UniversalSchematic::new("shading".into());
+        for (x, y, z, state) in blocks {
+            schematic.set_block(*x, *y, *z, state);
+        }
+        schematic
+    }
+
+    /// Mesh a schematic that fits one 16-block chunk.
+    fn batch(schematic: UniversalSchematic, rules: Option<&dyn ShaderRules>) -> MeshBatch {
+        let pack = pack();
+        let config = MeshConfig::new().with_greedy_meshing(rules.is_some());
+        let source =
+            CompactBlocks::from_schematic(schematic, Some(16), None, false, &|| Ok(())).unwrap();
+        let mut chunks =
+            ChunkMeshes::from_source(&source, &pack, &config, rules, &|| Ok(())).unwrap();
+        let mesh = chunks.next().unwrap().unwrap();
+        assert!(chunks.next().is_none());
+        BatchPacker::new(None, 0, 0, f32::INFINITY)
+            .pack(mesh)
+            .unwrap()
+    }
+
+    struct Vertex {
+        position: [f32; 3],
+        uv: [f32; 2],
+        normal: [f32; 3],
+        tint: [u8; 4],
+        light: [u8; 2],
+        occlusion: u8,
+        tangent: [f32; 4],
+        mid_uv: [f32; 2],
+        centre: [f32; 3],
+        emission: u8,
+        id: i32,
+    }
+
+    fn vertices(batch: &MeshBatch, part: &MeshPart) -> Vec<Vertex> {
+        assert_eq!(batch.vertex_stride, 44);
+        let end = part.vertex_offset + part.vertex_count as usize * 44;
+        batch.geometry[part.vertex_offset..end]
+            .as_chunks::<44>()
+            .0
+            .iter()
+            .map(|bytes| {
+                let unorm =
+                    |at: usize| f32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])) / 65535.0;
+                let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                let signed = |at: usize| f32::from(bytes[at] as i8);
+                let position: [f32; 3] = std::array::from_fn(|axis| {
+                    batch.origin[axis] + unorm(axis * 2) * batch.extent[axis]
+                });
+                Vertex {
+                    position,
+                    uv: [float(8), float(12)],
+                    normal: std::array::from_fn(|axis| signed(16 + axis) / 127.0),
+                    tint: bytes[20..24].try_into().unwrap(),
+                    light: [bytes[24], bytes[25]],
+                    occlusion: bytes[26],
+                    tangent: std::array::from_fn(|axis| signed(28 + axis) / 127.0),
+                    mid_uv: [unorm(32), unorm(34)],
+                    centre: std::array::from_fn(|axis| position[axis] + signed(36 + axis) / 64.0),
+                    emission: bytes[39],
+                    id: i32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+                }
+            })
+            .collect()
+    }
+
+    fn all_vertices(batch: &MeshBatch) -> Vec<Vertex> {
+        batch
+            .parts
+            .iter()
+            .flat_map(|part| vertices(batch, part))
+            .collect()
+    }
+
+    fn near(a: [f32; 3], b: [f32; 3], tolerance: f32) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tolerance)
+    }
+
+    #[test]
+    fn every_quad_names_the_block_that_drew_it() {
+        let batch = batch(
+            build(&[
+                (0, 0, 0, BlockState::new("minecraft:stone")),
+                (1, 0, 0, BlockState::new("minecraft:grass_block")),
+                (5, 0, 0, BlockState::new("minecraft:torch")),
+                (9, 0, 0, BlockState::new("minecraft:wide")),
+            ]),
+            Some(&Rules(None)),
+        );
+        let mut counts = BTreeMap::new();
+        for vertex in all_vertices(&batch) {
+            let (block, reach, emission) = match vertex.id {
+                STONE => (0.0, 0.5, 0),
+                GRASS => (1.0, 0.5, 0),
+                // Its sides stand in the middle of the neighbouring cells.
+                WIDE => (9.0, 1.5, 0),
+                _ => (5.0, 0.0, 14),
+            };
+            assert!(near(vertex.centre, [block, 0.0, 0.0], 0.02));
+            if reach > 0.0 {
+                let offset = vertex.position[0] - block;
+                assert!((offset.abs() - reach).abs() < 0.01);
+            }
+            assert_eq!(vertex.emission, emission);
+            if emission > 0 {
+                assert_eq!(vertex.light, [238, 255], "14 of 15 under open sky");
+            }
+            assert_eq!(vertex.tint != [255; 4], vertex.id == GRASS);
+            *counts.entry(vertex.id).or_insert(0) += 1;
+        }
+        // The faces between stone and grass are hidden.
+        assert_eq!((counts[&STONE], counts[&GRASS]), (20, 20));
+        assert_eq!(counts[&WIDE], 24);
+        assert!(counts.contains_key(&-1));
+    }
+
+    /// Position, normal and one more byte of every triangle corner.
+    fn triangles(batch: &MeshBatch, byte: usize) -> Vec<[[u8; 13]; 3]> {
+        let stride = batch.vertex_stride as usize;
+        let mut result = Vec::new();
+        for part in &batch.parts {
+            assert_eq!(part.index_size, 2);
+            let end = part.index_offset + part.index_count as usize * 2;
+            for corners in batch.geometry[part.index_offset..end].as_chunks::<6>().0 {
+                let mut triangle = [[0; 13]; 3];
+                for (corner, index) in triangle.iter_mut().zip(corners.as_chunks::<2>().0) {
+                    let start =
+                        part.vertex_offset + usize::from(u16::from_le_bytes(*index)) * stride;
+                    let vertex = &batch.geometry[start..start + stride];
+                    corner[..8].copy_from_slice(&vertex[..8]);
+                    corner[8..12].copy_from_slice(&vertex[16..20]);
+                    corner[12] = vertex[byte];
+                }
+                triangle.sort_unstable();
+                result.push(triangle);
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+
+    #[test]
+    fn ambient_occlusion_moves_out_of_the_tint_and_keeps_its_curve() {
+        let corner = || {
+            build(
+                &[(1, 0, 1), (2, 1, 1), (1, 1, 2), (2, 1, 2)]
+                    .map(|(x, y, z)| (x, y, z, BlockState::new("minecraft:stone"))),
+            )
+        };
+        let shaded = batch(corner(), Some(&Rules(None)));
+        let baked = batch(corner(), None);
+        let vertices = all_vertices(&shaded);
+        assert!(vertices.iter().all(|vertex| vertex.tint == [255; 4]));
+        assert!(vertices.iter().any(|vertex| vertex.occlusion < 255));
+        assert!(vertices.iter().any(|vertex| vertex.occlusion == 255));
+        // Stone is untinted, so its red channel holds the baked brightness.
+        assert_eq!(triangles(&shaded, 26), triangles(&baked, 20));
+    }
+
+    #[test]
+    fn tangent_frames_follow_the_texture_on_every_face() {
+        let batch = batch(
+            build(&[(0, 0, 0, BlockState::new("minecraft:turned"))]),
+            Some(&Rules(None)),
+        );
+        let vertices = all_vertices(&batch);
+        let quads = vertices.as_chunks::<4>().0;
+        assert_eq!(quads.len(), 6);
+        let mut normals = Vec::new();
+        for quad in quads {
+            let Vertex {
+                position,
+                uv,
+                normal,
+                tangent: [x, y, z, handedness],
+                mid_uv,
+                ..
+            } = quad[0];
+            let tangent = [x, y, z];
+            let bitangent = cross(normal, tangent).map(|value| value * handedness);
+            let size: [f32; 2] = std::array::from_fn(|axis| (mid_uv[axis] - uv[axis]).abs() * 2.0);
+            for vertex in quad {
+                let [u, v]: [f32; 2] =
+                    std::array::from_fn(|axis| (vertex.uv[axis] - uv[axis]) / size[axis]);
+                let expected = std::array::from_fn(|axis| {
+                    position[axis] + tangent[axis] * u + bitangent[axis] * v
+                });
+                assert!(
+                    near(vertex.position, expected, 0.02),
+                    "normal {normal:?}: {:?} is not {expected:?}",
+                    vertex.position
+                );
+            }
+            normals.push(normal.map(|value| value as i32));
+        }
+        normals.sort_unstable();
+        normals.dedup();
+        assert_eq!(normals.len(), 6);
+    }
+
+    #[test]
+    fn entity_models_get_their_own_class_and_id() {
+        let mut schematic = build(&[
+            (0, 0, 0, BlockState::new("minecraft:stone")),
+            (3, 0, 0, BlockState::new("minecraft:chest")),
+            (
+                6,
+                0,
+                0,
+                // One glyph comes from the pack's tile, the other from a font page.
+                BlockState::new("minecraft:oak_sign").with_property("text1", "A\u{4e2d}"),
+            ),
+        ]);
+        schematic.add_entity(Entity::new("minecraft:armor_stand".into(), (9.5, 0.0, 0.5)));
+        let batch = batch(schematic, Some(&Rules(None)));
+        let mut seen = BTreeMap::new();
+        for part in &batch.parts {
+            for vertex in vertices(&batch, part) {
+                let sheet = part.texture_index != 0;
+                *seen.entry((part.class, vertex.id, sheet)).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            seen.keys().copied().collect::<Vec<_>>(),
+            [
+                (PartClass::Terrain, STONE, false),
+                (PartClass::BlockEntity, CHEST, false),
+                (PartClass::BlockEntity, SIGN, false),
+                (PartClass::BlockEntity, SIGN, true),
+                (PartClass::Entity, ARMOR_STAND, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn water_of_a_waterlogged_block_follows_the_water_rule() {
+        let slab = BlockState::new("minecraft:oak_slab")
+            .with_property("type", "bottom")
+            .with_property("waterlogged", "true");
+        let batch = batch(build(&[(0, 0, 0, slab)]), Some(&Rules(None)));
+        let mut ids = BTreeMap::new();
+        let mut tints = Vec::new();
+        for part in &batch.parts {
+            for vertex in vertices(&batch, part) {
+                ids.insert(vertex.id, (part.liquid, part.alpha_mode));
+                if part.liquid.is_some() {
+                    tints.push(vertex.tint);
+                }
+            }
+        }
+        assert_eq!(
+            ids,
+            BTreeMap::from([(WATER, (Some(Liquid::Water), 2)), (SLAB, (None, 0))])
+        );
+        tints.dedup();
+        assert_eq!(tints.len(), 1, "face shading is light, not tint");
+    }
+
+    #[test]
+    fn a_layer_rule_replaces_the_layer_the_texture_selects() {
+        let stone = || build(&[(0, 0, 0, BlockState::new("minecraft:stone"))]);
+        for (layer, alpha_mode) in [(None, 0), (Some(RenderLayer::Translucent), 2)] {
+            let batch = batch(stone(), Some(&Rules(layer)));
+            assert_eq!(batch.parts.len(), 1);
+            assert_eq!(batch.parts[0].alpha_mode, alpha_mode);
+        }
+    }
+
+    #[test]
+    fn column_cuts_keep_their_parts() {
+        let pack = pack();
+        let config = meshing::mesher_config(&MeshConfig::new().with_greedy_meshing(false));
+        let palette = [
+            BlockState::new("minecraft:water"),
+            BlockState::new("minecraft:glass"),
+            BlockState::new("minecraft:stone"),
+            BlockState::new("minecraft:oak_slab").with_property("waterlogged", "true"),
+        ]
+        .map(|state| meshing::block_state_to_input_block(&state));
+        let wet = palette.each_ref().map(builder::wet);
+        let origin = BlockPosition::new(0, 0, 0);
+        let atlas = atlas::build(
+            pack.pack(),
+            &config,
+            palette.iter().map(|block| (origin, block)),
+        )
+        .unwrap();
+        let mut mesher = StateMesher::new(pack.pack(), &config, &atlas, false);
+        let states: Vec<_> = palette
+            .iter()
+            .zip(&wet)
+            .map(|(block, wet)| mesher.shading(block, wet, &Rules(None)).unwrap())
+            .collect();
+        let sky = SkyTops::collect(std::iter::empty());
+        let light = LightGrid::flood([0; 3], [0; 3], std::iter::empty(), &sky);
+        let shading = Shading {
+            states: &states,
+            water: BlockRule::default(),
+            light: &light,
+        };
+        let blocks = [
+            (0, 0, 0, 0),
+            (3, 0, 0, 3),
+            (7, 0, 7, 1),
+            (15, 0, 5, 1),
+            (15, 0, 6, 1),
+            (0, 0, 9, 2),
+        ]
+        .map(|(x, y, z, state)| (BlockPosition::new(x, y, z), state));
+        let beyond = [(-1, 0, 0, 0), (16, 0, 5, 1), (-1, 0, 9, 2)]
+            .map(|(x, y, z, state)| (BlockPosition::new(x, y, z), state));
+        let context: Vec<_> = blocks
+            .iter()
+            .chain(&beyond)
+            .map(|&(position, state)| (position, &palette[state as usize]))
+            .collect();
+        let parts = |shading: Option<&Shading<'_>>| {
+            let mesh = builder::mesh_columns(
+                MeshParams {
+                    pack: pack.pack(),
+                    config: &config,
+                    shared_atlas: &atlas,
+                    palette: &palette,
+                    atlas_only: &[false; 4],
+                    plain: None,
+                    wet: &wet,
+                    blocks: &blocks,
+                    context: &context,
+                    entities: &[],
+                    bounds: BoundingBox::new([0.0, -64.0, 0.0], [16.0, 320.0, 16.0]),
+                    alias_missing_refs: false,
+                    font: None,
+                    shading,
+                },
+                false,
+            )
+            .unwrap();
+            let batch = BatchPacker::new(None, 0, 0, f32::INFINITY)
+                .pack(mesh)
+                .unwrap();
+            let mut vertices = BTreeMap::new();
+            for part in &batch.parts {
+                let key = (part.alpha_mode, part.liquid, part.cut_side, part.cut_group);
+                *vertices.entry(key).or_insert(0) += part.vertex_count;
+            }
+            vertices
+        };
+        let plain = parts(None);
+        for key in [
+            (2, Some(Liquid::Water), CutSide::NegX, CutGroup::Water),
+            (2, Some(Liquid::Water), CutSide::NegZ, CutGroup::Water),
+            (2, None, CutSide::PosX, CutGroup::Glass),
+        ] {
+            assert!(plain.contains_key(&key), "the fixture lacks {key:?}");
+        }
+        assert_eq!(parts(Some(&shading)), plain);
+    }
+}

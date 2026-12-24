@@ -33,7 +33,7 @@ impl<'a> MeshStream<'a> {
             return Err("The mesh worker window must be from 1 to 8.".into());
         }
         current()?;
-        let mut chunks = ChunkMeshes::from_source(&source.source, pack, config, current)?;
+        let mut chunks = ChunkMeshes::from_source(&source.source, pack, config, None, current)?;
         let packer = BatchPacker::new(
             Some(Texture {
                 index: 0,

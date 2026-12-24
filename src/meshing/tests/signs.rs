@@ -146,7 +146,8 @@ fn mesh_boards(
         fixture.build(&mut world);
     }
     let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
-    let meshes = super::super::ChunkMeshes::from_source(&source, pack, config, &|| Ok(())).unwrap();
+    let meshes =
+        super::super::ChunkMeshes::from_source(&source, pack, config, None, &|| Ok(())).unwrap();
     collect_boards(fixtures, meshes)
 }
 
@@ -162,7 +163,8 @@ fn mesh_decoded_boards(
     }
     let bytes = nucleation::formats::litematic::to_litematic(&world).unwrap();
     let source = decoded_source(&bytes);
-    let meshes = super::super::ChunkMeshes::from_source(&source, pack, config, &|| Ok(())).unwrap();
+    let meshes =
+        super::super::ChunkMeshes::from_source(&source, pack, config, None, &|| Ok(())).unwrap();
     collect_boards(fixtures, meshes)
 }
 
@@ -588,7 +590,7 @@ fn unicode_board_text_samples_clamped_cutout_pixels_outside_the_atlas() {
     let config = crate::mesh_config();
     let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
     let meshes =
-        super::super::ChunkMeshes::from_source(&source, &pack, &config, &|| Ok(())).unwrap();
+        super::super::ChunkMeshes::from_source(&source, &pack, &config, None, &|| Ok(())).unwrap();
     let mut packer = crate::batch::BatchPacker::new(None, 2, 2, f32::INFINITY);
     let mut glyphs = 0;
     for mesh in meshes {
@@ -643,12 +645,17 @@ fn missing_pack_font_samples_the_unifont_a_crossbar() {
         .build(&mut world);
     let pack = super::fixtures::test_pack_with_font(None);
     let source = CompactBlocks::from_schematic(world, None, None, false, &|| Ok(())).unwrap();
-    let mesh =
-        super::super::ChunkMeshes::from_source(&source, &pack, &crate::mesh_config(), &|| Ok(()))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
+    let mesh = super::super::ChunkMeshes::from_source(
+        &source,
+        &pack,
+        &crate::mesh_config(),
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap();
     let material = mesh
         .greedy_materials
         .iter()
@@ -912,7 +919,8 @@ fn threaded_sign_meshing_matches_serial() {
             CompactBlocks::from_schematic(world.clone(), Some(16), threads, false, &|| Ok(()))
                 .unwrap();
         let meshes =
-            super::super::ChunkMeshes::from_source(&source, &pack, &config, &|| Ok(())).unwrap();
+            super::super::ChunkMeshes::from_source(&source, &pack, &config, None, &|| Ok(()))
+                .unwrap();
         let mut all = Vec::new();
         for mesh in meshes {
             let mesh = mesh.unwrap();
