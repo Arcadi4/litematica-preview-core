@@ -71,6 +71,7 @@ let mut session = RegionSession::open(
         preview: PreviewOptions { chunk_size: Some(32), ..PreviewOptions::default() },
         limits: DecodeLimits::default(),
         caps: false,
+        rules: None,
     },
     &|| Ok(()),
 )?;
@@ -114,12 +115,36 @@ geometry `origin` and `extent`, not its source chunk-grid bounds. Parts use
 16-bit indices up to 65,536 vertices and 32-bit indices above that boundary.
 All multibyte values are little-endian, with 4-byte-aligned part offsets.
 
-`MeshStream` always uses the compact layout. `load_chunks` preserves detail
+`MeshStream::new` always uses the compact layout. `load_chunks` preserves detail
 in batches spanning more than 256 blocks along any axis by using a 28-byte
 layout with absolute float3 positions, followed by the same UV, normal, and
 color attributes. Check `vertex_stride` before binding attributes; the float
 layout uses an identity position transform. No rendering-platform switch is
 needed.
+
+### Shader pack geometry
+
+Hosts that draw with Minecraft shader packs can ask for 44-byte vertices
+(`SHADER_VERTEX_STRIDE`) through `MeshStream::with_rules` or
+`RegionSessionOptions::rules`. `ShaderRules` maps each block state to a pack's
+block ID and render layer, and each entity to its ID. The first 24 bytes match
+the compact layout, except that the color leaves out ambient occlusion. The rest is:
+
+| Offset | Format | Content |
+|---|---|---|
+| 24 | UNORM8x4 | block light, sky light, ambient occlusion, unused |
+| 28 | SNORM8x4 | tangent along +U, handedness in w |
+| 32 | UNORM16x2 | center of the quad's UV rectangle |
+| 36 | SINT8x4 | 64 × offset to the block center, light emission in w |
+| 40 | SINT32 | block or entity ID, -1 when unmapped |
+
+Every block face uses the atlas in this layout: there are no greedy textures and no
+caps. `MeshPart::class` separates terrain, block entities and entities.
+Light comes from the blocks, not from light saved in a world. `material_maps`
+on `MeshStream` and `PackAtlas` returns the pack's normal and specular textures,
+laid out like the atlas.
+
+### Textures
 
 Texture zero is the clamped atlas and must not generate mipmaps. Greedy
 textures repeat and may generate mipmaps. Texture IDs remain stable throughout
