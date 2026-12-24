@@ -1071,6 +1071,59 @@ mod tests {
     }
 
     #[test]
+    fn a_liquid_walled_in_by_solid_blocks_surfaces_only_at_its_own_cut() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        for (name, liquid) in [
+            ("minecraft:water", Liquid::Water),
+            ("minecraft:lava", Liquid::Lava),
+        ] {
+            let mut blocks = vec![([4, 1, 4], name)];
+            for [x, y, z] in [
+                [3, 1, 4],
+                [5, 1, 4],
+                [4, 0, 4],
+                [4, 2, 4],
+                [4, 1, 3],
+                [4, 1, 5],
+            ] {
+                blocks.push(([x, y, z], "minecraft:stone"));
+            }
+            let surfaces = |blocks: &[_]| {
+                let mut session = column(&pack, blocks, true);
+                let batch = column_batch(&mut session);
+                assert_cap_ranges(&batch);
+                let ordinary = batch
+                    .parts
+                    .iter()
+                    .any(|part| !part.cap && part.liquid == Some(liquid));
+                let caps: Vec<_> = batch
+                    .caps
+                    .iter()
+                    .filter(|range| batch.parts[range.part].liquid == Some(liquid))
+                    .map(|range| (range.layer, range.index_count))
+                    .collect();
+                (ordinary, caps)
+            };
+            assert_eq!(surfaces(&blocks), (false, vec![(1, 6)]), "{name}");
+            blocks[0].1 = "minecraft:packed_ice[waterlogged=true]";
+            assert_eq!(
+                surfaces(&blocks),
+                (false, Vec::new()),
+                "a full host hides it"
+            );
+            blocks[0].1 = name;
+            blocks.pop();
+            assert_eq!(
+                surfaces(&blocks),
+                (true, Vec::new()),
+                "{name} seen from a side"
+            );
+        }
+    }
+
+    #[test]
     fn a_cut_draws_water_before_glass_and_dry_caps_last() {
         use crate::Liquid;
 

@@ -561,13 +561,22 @@ impl Passes<'_> {
             for &(pos, state) in row {
                 let cell = (pos.z - min[1]) as usize * width + (pos.x - min[0]) as usize;
                 let state = state as usize;
-                if !matches!(self.wet[state], Wet::Dry)
-                    && let Some(above) = self
+                if !matches!(self.wet[state], Wet::Dry) {
+                    let lava = self.palette[state].block_id() == "lava";
+                    let submerged = self
                         .liquids
                         .and_then(|map| map.get(&pos.neighbor(Direction::Up)))
-                {
-                    let lava = self.palette[state].block_id() == "lava";
-                    if lava == (above.block_id() == "lava") {
+                        .is_some_and(|above| lava == (above.block_id() == "lava"));
+                    // The mesher skips an enclosed cell, surface included. A host that fills
+                    // the cut plane covers its water.
+                    let enclosed = || {
+                        self.config.cull_occluded_blocks
+                            && culler.is_fully_occluded(pos)
+                            && !tops
+                                .get(slots[state])
+                                .is_some_and(|faces| faces.iter().any(CapFace::fills_cell))
+                    };
+                    if submerged || enclosed() {
                         fluids.resize(cells, None);
                         fluids[cell] = Some(CapTile {
                             part: usize::from(lava),
@@ -619,6 +628,12 @@ struct CapFace {
     part: usize,
     quad: Quad,
     pattern: [u32; 6],
+}
+
+impl CapFace {
+    fn fills_cell(&self) -> bool {
+        self.quad.top_bounds() == [-0.5, 0.5, -0.5, 0.5, 0.5]
+    }
 }
 
 fn capture_tops(
