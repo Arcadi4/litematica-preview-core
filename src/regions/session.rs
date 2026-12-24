@@ -27,6 +27,8 @@ const COLUMN_CACHE: usize = 64;
 pub struct RegionSessionOptions {
     pub preview: PreviewOptions,
     pub limits: DecodeLimits,
+    /// Include hidden top faces for ceiling cuts in [`RegionSession::open_columns`].
+    pub caps: bool,
 }
 
 /// One step of a region session.
@@ -58,6 +60,7 @@ pub struct RegionSession<'a> {
     config: MeshConfig,
     chunk_size: i32,
     independent_columns: bool,
+    caps: bool,
     thread_count: usize,
     /// `None` marks absent, unreadable or external source columns.
     loaded: HashMap<SourceChunk, Option<DecodedChunk>>,
@@ -129,6 +132,7 @@ impl<'a> RegionSession<'a> {
             config: crate::mesh_config(),
             chunk_size,
             independent_columns: false,
+            caps: options.caps,
             thread_count: usize::from(options.preview.thread_count.unwrap_or(1)),
             loaded: HashMap::new(),
             column_lru: VecDeque::new(),
@@ -286,6 +290,7 @@ impl<'a> RegionSession<'a> {
             bounds,
             coord,
             column_cuts: self.independent_columns,
+            caps: self.caps,
         };
         let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
 
@@ -323,7 +328,7 @@ impl<'a> RegionSession<'a> {
             .checked_add(block_entities)
             .ok_or("Block entity count exceeds i64.")?;
         self.packer.set_source_counts(next_blocks, next_entities);
-        let batch = match self.packer.pack_prepared(mesh) {
+        let batch = match self.packer.pack_prepared(mesh, Some(self.pack.pack())) {
             Ok(batch) => batch,
             Err(error) => {
                 self.warnings.push(format!(
@@ -343,7 +348,8 @@ impl<'a> RegionSession<'a> {
         self.texture_bytes = self.texture_bytes.saturating_add(texture_bytes);
         let entry = MeshEntry {
             bytes: batch.geometry.len()
-                + batch.parts.len() * std::mem::size_of::<crate::MeshPart>(),
+                + std::mem::size_of_val(batch.parts.as_slice())
+                + std::mem::size_of_val(batch.caps.as_slice()),
             triangles: batch.info.triangle_count,
             parts: batch.info.part_count,
             block_count: blocks.len() as i64,
@@ -404,7 +410,7 @@ impl<'a> RegionSession<'a> {
         self.resident_order.retain(|chunk| !removed.contains(chunk));
         self.queue.retain(|chunk| !removed.contains(chunk));
         self.recompute_bounds();
-        if self.part_count == 0 {
+        if self.bounds.is_none() {
             self.texture_count = 0;
         }
     }
@@ -464,7 +470,7 @@ impl<'a> RegionSession<'a> {
             block_entity_count: self.block_entity_count,
             triangle_count: self.triangle_count,
             part_count: self.part_count,
-            texture_count: if self.part_count == 0 {
+            texture_count: if self.bounds.is_none() {
                 0
             } else {
                 self.texture_count.max(1)
@@ -856,6 +862,7 @@ mod tests {
                 ..PreviewOptions::default()
             },
             limits: DecodeLimits::default(),
+            caps: false,
         }
     }
 
@@ -866,6 +873,392 @@ mod tests {
 
     fn entry_bytes(geometry: usize, parts: usize) -> usize {
         geometry + parts * std::mem::size_of::<crate::MeshPart>()
+    }
+
+    fn column<'a>(
+        pack: &'a ResourcePackSource,
+        blocks: &[([i32; 3], &str)],
+        caps: bool,
+    ) -> RegionSession<'a> {
+        let record = zlib_record(&chunk_nbt(0, 0, blocks));
+        let source = RegionSource::Memory {
+            region: (0, 0),
+            bytes: region_bytes(&[((0, 0), record)]).into(),
+        };
+        let options = RegionSessionOptions {
+            caps,
+            ..options(16)
+        };
+        let mut session =
+            RegionSession::open_columns([source], pack, atlas(pack), options, &|| Ok(())).unwrap();
+        session.set_requests(&[(0, 0, 0)]);
+        session
+    }
+
+    fn column_batch(session: &mut RegionSession<'_>) -> MeshBatch {
+        let RegionStep::Batch(batch) = session.step(&|| Ok(())).unwrap() else {
+            panic!("missing batch: {:?}", session.take_warnings());
+        };
+        batch
+    }
+
+    fn assert_cap_ranges(batch: &MeshBatch) {
+        let mut ranges = batch.caps.iter().peekable();
+        for (index, part) in batch.parts.iter().enumerate() {
+            assert_eq!(part.cap, index >= batch.info.part_count as usize);
+            if !part.cap {
+                continue;
+            }
+            let mut first = 0;
+            let mut previous = None;
+            while let Some(range) = ranges.next_if(|range| range.part == index) {
+                assert!(previous.is_none_or(|layer| layer < range.layer));
+                previous = Some(range.layer);
+                assert_eq!(range.first_index, first);
+                assert!(range.index_count > 0 && range.index_count % 6 == 0);
+                first += range.index_count;
+                for i in range.first_index..first {
+                    let offset = part.index_offset + i as usize * part.index_size as usize;
+                    let bytes = &batch.geometry[offset..offset + part.index_size as usize];
+                    let vertex = if part.index_size == 2 {
+                        u16::from_le_bytes(bytes.try_into().unwrap()) as usize
+                    } else {
+                        u32::from_le_bytes(bytes.try_into().unwrap()) as usize
+                    };
+                    assert_eq!(vertex / 4, i as usize / 6);
+                    let v = part.vertex_offset + vertex * batch.vertex_stride as usize;
+                    let y = u16::from_le_bytes(batch.geometry[v + 2..v + 4].try_into().unwrap());
+                    let y = batch.origin[1] + batch.extent[1] * f32::from(y) / 65535.0;
+                    assert!((y - (range.layer as f32 + 0.5)).abs() < 0.004);
+                    assert_eq!(&batch.geometry[v + 16..v + 19], &[0, 127, 0]);
+                }
+            }
+            assert_eq!(first, part.index_count);
+        }
+        assert!(ranges.next().is_none());
+    }
+
+    #[test]
+    fn stone_stack_adds_only_the_hidden_top_without_changing_ordinary_geometry() {
+        let pack = crate::meshing::tests::test_pack();
+        let blocks = [
+            ([4, 1, 4], "minecraft:stone"),
+            ([4, 2, 4], "minecraft:stone"),
+        ];
+        let plain = column_batch(&mut column(&pack, &blocks, false));
+        let cut = column_batch(&mut column(&pack, &blocks, true));
+        assert!(plain.caps.is_empty() && plain.parts.iter().all(|p| !p.cap));
+        assert_eq!(cut.caps.len(), 1);
+        assert_eq!((cut.caps[0].layer, cut.caps[0].index_count), (1, 6));
+        assert_cap_ranges(&cut);
+        assert_eq!(plain.vertex_count, cut.vertex_count);
+        assert_eq!(plain.index_count, cut.index_count);
+        assert_eq!(plain.info.triangle_count, cut.info.triangle_count);
+        assert_eq!(plain.info.part_count, cut.info.part_count);
+        assert_eq!((plain.origin, plain.extent), (cut.origin, cut.extent));
+        fn vertices(batch: &MeshBatch) -> Vec<(u32, &[u8])> {
+            let mut quads = Vec::new();
+            for part in batch.parts.iter().filter(|p| !p.cap) {
+                let bytes = &batch.geometry[part.vertex_offset..part.index_offset];
+                for quad in bytes.chunks_exact(4 * batch.vertex_stride as usize) {
+                    quads.push((part.texture_index, quad));
+                }
+            }
+            quads.sort_unstable();
+            quads
+        }
+        assert_eq!(vertices(&plain), vertices(&cut));
+    }
+
+    #[test]
+    fn solid_and_flooded_columns_merge_every_hidden_layer_including_enclosed_cells() {
+        use crate::Liquid;
+        use schematic_mesher::resource_pack::TextureData;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let first = [20, 90, 180, 255].repeat(8 * 8);
+        for name in ["water", "lava"] {
+            let pixels = [first.as_slice(), &[0; 8 * 8 * 4]].concat();
+            pack.pack_mut().add_texture(
+                "minecraft",
+                &format!("block/{name}_still"),
+                TextureData::new(8, 16, pixels),
+            );
+        }
+        for (name, liquid) in [
+            ("minecraft:stone", None),
+            ("minecraft:water", Some(Liquid::Water)),
+            ("minecraft:lava", Some(Liquid::Lava)),
+        ] {
+            let mut blocks = Vec::new();
+            for y in 0..3 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        blocks.push(([x, y, z], name));
+                    }
+                }
+            }
+            let mut session = column(&pack, &blocks, true);
+            let batch = column_batch(&mut session);
+            assert_cap_ranges(&batch);
+            assert_eq!(batch.caps.len(), 2);
+            let cap = &batch.parts[batch.caps[0].part];
+            assert_eq!(cap.liquid, liquid);
+            assert_eq!(cap.min, [-0.5, 0.5, -0.5]);
+            assert_eq!(cap.max, [15.5, 1.5, 15.5]);
+            for (y, range) in batch.caps.iter().enumerate() {
+                assert_eq!(range.part, batch.caps[0].part);
+                assert_eq!((range.layer, range.index_count), (y as i32, 6));
+            }
+            let texture = batch
+                .textures
+                .iter()
+                .find(|t| t.index == cap.texture_index)
+                .unwrap();
+            assert!(texture.repeat);
+            if liquid.is_some() {
+                assert_eq!((texture.width, texture.height), (8, 8));
+                assert_eq!(texture.pixels, first);
+                let water = liquid == Some(Liquid::Water);
+                assert_eq!(cap.alpha_mode, if water { 2 } else { 0 });
+                assert_eq!(
+                    batch.geometry[cap.vertex_offset + 23],
+                    if water { 204 } else { 255 }
+                );
+            }
+            let bytes = batch.geometry.len()
+                + std::mem::size_of_val(batch.parts.as_slice())
+                + std::mem::size_of_val(batch.caps.as_slice());
+            assert_eq!(session.geometry_bytes((0, 0, 0)), bytes);
+            let before = session.resident_bytes();
+            session.release(&[(0, 0, 0)]);
+            assert_eq!(before - session.resident_bytes(), bytes);
+            session.set_requests(&[(0, 0, 0)]);
+            assert!(column_batch(&mut session).textures.is_empty());
+        }
+    }
+
+    #[test]
+    fn underwater_plants_hold_the_water_around_them() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        let water = |plant: &str| {
+            let blocks = ["minecraft:water", plant, "minecraft:water"];
+            let blocks: Vec<_> = (0..).map(|y| [4, y, 4]).zip(blocks).collect();
+            let mut session = column(&pack, &blocks, true);
+            let batch = column_batch(&mut session);
+            let part = |cap| {
+                let parts = batch.parts.iter().filter(move |part| part.cap == cap);
+                parts
+                    .filter(|part| part.liquid == Some(Liquid::Water))
+                    .map(|part| part.index_count)
+                    .sum::<u32>()
+            };
+            (part(false), part(true))
+        };
+        let open = water("minecraft:water");
+        assert_eq!(open.1, 12);
+        for plant in [
+            "kelp",
+            "kelp_plant",
+            "seagrass",
+            "tall_seagrass",
+            "bubble_column",
+        ] {
+            assert_eq!(water(&format!("minecraft:{plant}")), open, "{plant}");
+        }
+    }
+
+    #[test]
+    fn a_liquid_walled_in_by_solid_blocks_surfaces_only_at_its_own_cut() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        for (name, liquid) in [
+            ("minecraft:water", Liquid::Water),
+            ("minecraft:lava", Liquid::Lava),
+        ] {
+            let mut blocks = vec![([4, 1, 4], name)];
+            for [x, y, z] in [
+                [3, 1, 4],
+                [5, 1, 4],
+                [4, 0, 4],
+                [4, 2, 4],
+                [4, 1, 3],
+                [4, 1, 5],
+            ] {
+                blocks.push(([x, y, z], "minecraft:stone"));
+            }
+            let surfaces = |blocks: &[_]| {
+                let mut session = column(&pack, blocks, true);
+                let batch = column_batch(&mut session);
+                assert_cap_ranges(&batch);
+                let ordinary = batch
+                    .parts
+                    .iter()
+                    .any(|part| !part.cap && part.liquid == Some(liquid));
+                let caps: Vec<_> = batch
+                    .caps
+                    .iter()
+                    .filter(|range| batch.parts[range.part].liquid == Some(liquid))
+                    .map(|range| (range.layer, range.index_count))
+                    .collect();
+                (ordinary, caps)
+            };
+            assert_eq!(surfaces(&blocks), (false, vec![(1, 6)]), "{name}");
+            if liquid == Liquid::Water {
+                for (host, caps) in [
+                    ("minecraft:stone[waterlogged=true]", vec![]),
+                    ("minecraft:oak_leaves[waterlogged=true]", vec![(1, 6)]),
+                    ("minecraft:packed_ice[waterlogged=true]", vec![(1, 6)]),
+                ] {
+                    blocks[0].1 = host;
+                    assert_eq!(surfaces(&blocks), (false, caps), "{host}");
+                }
+                blocks[0].1 = name;
+            }
+            blocks.pop();
+            assert_eq!(
+                surfaces(&blocks),
+                (true, Vec::new()),
+                "{name} seen from a side"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_draws_water_before_glass_and_dry_caps_last() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        let blocks = [
+            ([4, 0, 4], "minecraft:water"),
+            ([4, 1, 4], "minecraft:water"),
+            ([6, 0, 4], "minecraft:glass"),
+            ([8, 0, 4], "minecraft:white_stained_glass"),
+            ([8, 1, 4], "minecraft:white_stained_glass"),
+        ];
+        let mut session = column(&pack, &blocks, true);
+        let batch = column_batch(&mut session);
+        assert_cap_ranges(&batch);
+        let order = |ceiling| -> Vec<_> {
+            batch
+                .draws(ceiling)
+                .filter(|(part, _)| part.alpha_mode == 2)
+                .map(|(part, indices)| (part.cap, part.liquid, indices.len()))
+                .collect()
+        };
+        let ordinary = order(None);
+        assert!(ordinary.iter().all(|draw| !draw.0));
+        let dry = ordinary.iter().position(|draw| draw.1.is_none()).unwrap();
+        assert!(dry > 0 && ordinary[dry..].iter().all(|draw| draw.1.is_none()));
+        let cut = order(Some(0));
+        assert_eq!(cut[0], (true, Some(Liquid::Water), 6));
+        assert_eq!(cut[1..=ordinary.len()], ordinary);
+        assert_eq!(cut[ordinary.len() + 1..], [(true, None, 6)]);
+        assert_eq!(order(Some(1)), ordinary);
+    }
+
+    #[test]
+    fn high_water_does_not_stand_in_for_the_covered_slab_it_floods() {
+        use crate::Liquid;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let resources = pack.pack_mut();
+        let models = resources.models.get_mut("minecraft").unwrap();
+        let mut slab = models["block/packed_ice"].clone();
+        slab.elements[0].from[1] = 8.0;
+        for face in slab.elements[0].faces.values_mut() {
+            face.texture = "block/stone".into();
+        }
+        models.insert("block/packed_ice".into(), slab);
+        let slab = "minecraft:packed_ice[waterlogged=true]";
+        let mut blocks = vec![([4, 0, 4], slab), ([4, 1, 4], "minecraft:stone")];
+        for x in [3, 5] {
+            for y in 0..2 {
+                blocks.push(([x, y, 4], "minecraft:water"));
+            }
+        }
+        let mut session = column(&pack, &blocks, true);
+        let batch = column_batch(&mut session);
+        assert_cap_ranges(&batch);
+        let lifted = batch.parts.iter().any(|part| {
+            let bytes = &batch.geometry[part.vertex_offset..part.index_offset];
+            part.liquid == Some(Liquid::Water)
+                && !part.cap
+                && bytes.chunks_exact(4 * 24).any(|quad| {
+                    quad.chunks_exact(24).all(|vertex| {
+                        let at = |axis: usize| {
+                            let value = [vertex[axis * 2], vertex[axis * 2 + 1]];
+                            batch.origin[axis]
+                                + batch.extent[axis] * f32::from(u16::from_le_bytes(value))
+                                    / 65535.0
+                        };
+                        (at(0) - 4.0).abs() < 0.51 && (at(1) - 0.5).abs() < 0.001
+                    })
+                })
+        });
+        assert!(lifted, "the neighbours lift the flooded cell's surface");
+        let dry: Vec<_> = batch
+            .caps
+            .iter()
+            .filter(|range| batch.parts[range.part].liquid.is_none())
+            .map(|range| (range.layer, range.index_count))
+            .collect();
+        assert_eq!(dry, [(0, 6)]);
+    }
+
+    #[test]
+    fn a_covered_upper_slab_with_no_other_faces_still_returns_a_batch() {
+        use schematic_mesher::Direction;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let model = pack.pack_mut().models.get_mut("minecraft").unwrap();
+        let slab = &mut model.get_mut("block/stone").unwrap().elements[0];
+        slab.from[1] = 8.0;
+        slab.faces.retain(|dir, _| *dir == Direction::Up);
+        let mut session = column(&pack, &[([0, 0, 0], "minecraft:stone")], true);
+        session.load_columns(&[(0, 0)], &|| Ok(())).unwrap();
+        let roof = session
+            .palette
+            .index_of(InputBlock::new("minecraft:unknown_texture"))
+            .unwrap() as u16;
+        let decoded = session.loaded.get_mut(&(0, 0)).unwrap().as_mut().unwrap();
+        let stone = decoded.sections.remove(&0).unwrap()[0];
+        for (section, y, block) in [(19, 15, stone), (20, 0, roof)] {
+            let mut cells = Box::new([chunk::AIR_INDEX; SECTION_CELLS]);
+            cells[y * 256 + 17] = block;
+            decoded.sections.insert(section, cells);
+        }
+        let batch = column_batch(&mut session);
+        assert_cap_ranges(&batch);
+        assert_eq!((batch.vertex_count, batch.index_count), (0, 0));
+        assert_eq!((batch.info.triangle_count, batch.info.part_count), (0, 0));
+        assert_eq!(batch.caps.len(), 1);
+        assert_eq!(batch.caps[0].layer, 319);
+        assert_eq!(batch.info.min, [0.5, 319.5, 0.5]);
+        assert_eq!(batch.info.max, [1.5, 319.5, 1.5]);
+        assert_eq!(session.bounds(), Some((batch.info.min, batch.info.max)));
+    }
+
+    #[test]
+    fn a_model_without_top_culling_never_draws_a_second_visible_surface() {
+        use schematic_mesher::Direction;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let model = pack.pack_mut().models.get_mut("minecraft").unwrap();
+        let stone = &mut model.get_mut("block/stone").unwrap().elements[0];
+        stone.faces.get_mut(&Direction::Up).unwrap().cullface = None;
+        let blocks = [
+            ([1, 0, 1], "minecraft:stone"),
+            ([1, 1, 1], "minecraft:stone"),
+        ];
+        assert!(
+            column_batch(&mut column(&pack, &blocks, true))
+                .caps
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1034,6 +1427,7 @@ mod tests {
             batch.parts.iter().any(|part| {
                 part.cut_side == side
                     && part.cut_group == crate::CutGroup::Water
+                    && part.liquid == Some(crate::Liquid::Water)
                     && part.alpha_mode == 2
                     && part.vertex_count > 0
             })
@@ -1119,7 +1513,12 @@ mod tests {
         let exposed = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:stone")], "lava-stone");
         let joined = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:lava")], "lava-lava");
         assert_eq!(joined.info.triangle_count, exposed.info.triangle_count);
-        assert!(joined.parts.iter().all(|part| part.alpha_mode == 0));
+        assert!(
+            joined
+                .parts
+                .iter()
+                .all(|part| { part.alpha_mode == 0 && part.liquid == Some(crate::Liquid::Lava) })
+        );
     }
 
     #[test]

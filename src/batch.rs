@@ -1,7 +1,11 @@
 //! Renderer-neutral, independently owned upload batches.
 use std::collections::{HashMap, hash_map::Entry};
+use std::ops::Range;
 
-use nucleation::meshing::{MeshLayer, MeshOutput};
+use nucleation::meshing::MeshLayer;
+use schematic_mesher::mesh_output::GreedyMaterialOutput;
+use schematic_mesher::resource_pack::TextureData;
+use schematic_mesher::{BoundingBox, ResourcePack, TextureAtlas};
 
 use crate::{PreviewInfo, meshing::font};
 
@@ -39,6 +43,22 @@ pub enum CutGroup {
     HoneyBlock,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Liquid {
+    Water,
+    Lava,
+}
+
+/// The faces of one source block layer inside a cap part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapRange {
+    pub part: usize,
+    pub layer: i32,
+    /// Offset in indices from the start of this part.
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
 /// A draw into a batch's packed geometry. Offsets are measured in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshPart {
@@ -56,6 +76,10 @@ pub struct MeshPart {
     /// boundary cell. A water cell has two: its front and its back face.
     pub cut_side: CutSide,
     pub cut_group: CutGroup,
+    /// Set for fluid geometry, including the water of waterlogged blocks.
+    pub liquid: Option<Liquid>,
+    /// Hidden top faces. Draw only the layers a cut exposes; see [`MeshBatch::caps`].
+    pub cap: bool,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,
     /// the same space as the batch `origin`/`extent` convention.
     pub min: [f32; 3],
@@ -81,6 +105,9 @@ pub struct MeshBatch {
     /// 28: float3 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
     pub vertex_stride: u32,
     pub parts: Vec<MeshPart>,
+    /// Sorted by part and layer. All cap parts follow the ordinary geometry in storage; see
+    /// [`Self::draws`] for the order to draw them in.
+    pub caps: Vec<CapRange>,
     pub textures: Vec<Texture>,
     pub origin: [f32; 3],
     pub extent: [f32; 3],
@@ -88,6 +115,7 @@ pub struct MeshBatch {
     pub source_min: [f32; 3],
     pub source_max: [f32; 3],
     pub chunk_coord: Option<(i32, i32, i32)>,
+    /// Vertex, index, triangle and part counts exclude caps. Bounds include them.
     pub vertex_count: u32,
     pub index_count: u32,
     /// Geometry statistics describe this batch. Block counts describe the
@@ -95,11 +123,36 @@ pub struct MeshBatch {
     pub info: PreviewInfo,
 }
 
+impl MeshBatch {
+    /// The parts to draw, each with its part-local index range, in blending order. `ceiling`
+    /// adds the caps of that layer; the host still clips ordinary parts above it.
+    ///
+    /// Blended parts are unsorted, so exposed liquid caps come before every ordinary part and
+    /// panes blend over them. Dry caps come last. `caps` keeps its storage order.
+    pub fn draws(&self, ceiling: Option<i32>) -> impl Iterator<Item = (&MeshPart, Range<u32>)> {
+        let caps = move |liquid: bool| {
+            self.caps
+                .iter()
+                .filter(move |range| Some(range.layer) == ceiling)
+                .map(|range| {
+                    let end = range.first_index + range.index_count;
+                    (&self.parts[range.part], range.first_index..end)
+                })
+                .filter(move |(part, _)| part.liquid.is_some() == liquid)
+        };
+        let ordinary = self.parts.iter().filter(|part| !part.cap);
+        caps(true)
+            .chain(ordinary.map(|part| (part, 0..part.index_count)))
+            .chain(caps(false))
+    }
+}
+
 /// One alpha-blended layer, optionally restricted to a column cut face.
 pub(crate) struct TaggedLayer {
     pub(crate) layer: MeshLayer,
     pub(crate) cut_side: CutSide,
     pub(crate) cut_group: CutGroup,
+    pub(crate) liquid: Option<Liquid>,
 }
 
 impl TaggedLayer {
@@ -108,57 +161,118 @@ impl TaggedLayer {
             layer,
             cut_side: CutSide::None,
             cut_group: CutGroup::None,
+            liquid: None,
         }
     }
 }
 
-/// Mesher output with blend layers kept in draw order. Cut layers stay adjacent
-/// to the pass that produced them and carry their boundary and cull class.
-pub(crate) struct PreparedMesh {
-    pub(crate) output: MeshOutput,
+pub(crate) struct PreparedMaterial {
+    pub(crate) texture_path: String,
+    pub(crate) texture_png: Vec<u8>,
+    pub(crate) opaque: MeshLayer,
     pub(crate) transparent: Vec<TaggedLayer>,
-    pub(crate) greedy_transparent: Vec<Vec<TaggedLayer>>,
+}
+
+fn blend(layer: MeshLayer) -> Vec<TaggedLayer> {
+    if layer.indices.is_empty() {
+        Vec::new()
+    } else {
+        vec![TaggedLayer::untagged(layer)]
+    }
+}
+
+impl From<GreedyMaterialOutput> for PreparedMaterial {
+    fn from(material: GreedyMaterialOutput) -> Self {
+        Self {
+            texture_path: material.texture_path,
+            texture_png: material.texture_png,
+            opaque: material.opaque,
+            transparent: blend(material.transparent),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum TextureKey {
+    Block(String),
+    Still(Liquid),
+}
+
+pub(crate) struct CapLayer {
+    pub(crate) layer: MeshLayer,
+    pub(crate) alpha_mode: u32,
+    pub(crate) texture: Option<TextureKey>,
+}
+
+pub(crate) struct PreparedMesh {
+    pub(crate) opaque: MeshLayer,
+    pub(crate) lava: MeshLayer,
+    pub(crate) cutout: MeshLayer,
+    pub(crate) transparent: Vec<TaggedLayer>,
+    pub(crate) greedy_materials: Vec<PreparedMaterial>,
+    pub(crate) caps: Vec<CapLayer>,
+    pub(crate) atlas: TextureAtlas,
+    pub(crate) bounds: BoundingBox,
+    pub(crate) chunk_coord: Option<(i32, i32, i32)>,
+}
+
+#[cfg(test)]
+impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
+    fn from(output: nucleation::meshing::MeshOutput) -> Self {
+        Self {
+            opaque: output.opaque,
+            lava: MeshLayer::new(),
+            cutout: output.cutout,
+            transparent: blend(output.transparent),
+            greedy_materials: output
+                .greedy_materials
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            caps: Vec::new(),
+            atlas: output.atlas,
+            bounds: output.bounds,
+            chunk_coord: output.chunk_coord,
+        }
+    }
 }
 
 impl PreparedMesh {
-    pub(crate) fn from_output(mut output: MeshOutput) -> Self {
-        let transparent = if output.transparent.indices.is_empty() {
-            Vec::new()
-        } else {
-            vec![TaggedLayer::untagged(std::mem::take(
-                &mut output.transparent,
-            ))]
-        };
-        let greedy_transparent = output
-            .greedy_materials
-            .iter_mut()
-            .map(|material| {
-                let layer = std::mem::take(&mut material.transparent);
-                if layer.indices.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TaggedLayer::untagged(layer)]
-                }
-            })
-            .collect();
-        Self {
-            output,
-            transparent,
-            greedy_transparent,
-        }
+    pub(crate) fn layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
+        self.tagged_layers().map(|(layer, _)| layer)
+    }
+
+    pub(crate) fn dry_layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
+        self.tagged_layers()
+            .filter_map(|(layer, liquid)| liquid.is_none().then_some(layer))
+    }
+
+    fn tagged_layers(&self) -> impl Iterator<Item = ((&MeshLayer, u32, u32), Option<Liquid>)> {
+        [
+            ((&self.lava, 0, 0), Some(Liquid::Lava)),
+            ((&self.opaque, 0, 0), None),
+            ((&self.cutout, 0, 1), None),
+        ]
+        .into_iter()
+        .chain(
+            self.transparent
+                .iter()
+                .map(|tag| ((&tag.layer, 0, 2), tag.liquid)),
+        )
+        .chain(self.greedy_materials.iter().enumerate().flat_map(|(i, m)| {
+            let texture = i as u32 + 1;
+            let alpha = u32::from(font::page(&m.texture_path).is_some());
+            std::iter::once(((&m.opaque, texture, alpha), None)).chain(
+                m.transparent
+                    .iter()
+                    .map(move |tag| ((&tag.layer, texture, 2), tag.liquid)),
+            )
+        }))
+        .filter(|((layer, _, _), _)| !layer.indices.is_empty())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.output.opaque.indices.is_empty()
-            && self.output.cutout.indices.is_empty()
-            && self.transparent.iter().all(|l| l.layer.indices.is_empty())
-            && self.output.greedy_materials.iter().all(|material| {
-                material.opaque.indices.is_empty() && material.transparent.indices.is_empty()
-            })
-            && self
-                .greedy_transparent
-                .iter()
-                .all(|layers| layers.iter().all(|layer| layer.layer.indices.is_empty()))
+        self.caps.is_empty() && self.layers().next().is_none()
     }
 }
 
@@ -166,7 +280,7 @@ pub(crate) struct BatchPacker {
     atlas: Option<Texture>,
     // A stream borrows one immutable resource pack. A texture path therefore
     // identifies the same image across chunks, without retaining PNGs or pixels.
-    textures: HashMap<String, u32>,
+    textures: HashMap<TextureKey, u32>,
     block_count: i64,
     block_entity_count: i64,
     max_quantized_extent: f32,
@@ -198,34 +312,51 @@ impl BatchPacker {
         self.block_entity_count = block_entity_count;
     }
 
-    pub(crate) fn pack(&mut self, mesh: MeshOutput) -> Result<MeshBatch, String> {
-        self.pack_prepared(PreparedMesh::from_output(mesh))
+    pub(crate) fn pack(&mut self, mesh: impl Into<PreparedMesh>) -> Result<MeshBatch, String> {
+        self.pack_prepared(mesh.into(), None)
     }
 
-    pub(crate) fn pack_prepared(&mut self, mesh: PreparedMesh) -> Result<MeshBatch, String> {
-        if mesh.output.greedy_materials.len() != mesh.greedy_transparent.len() {
-            return Err(INVALID.into());
-        }
-        let mut stats = PackStats::new();
-        stats.add_layer(&mesh.output.opaque)?;
-        stats.add_layer(&mesh.output.cutout)?;
-        for tagged in &mesh.transparent {
-            stats.add_layer(&tagged.layer)?;
-        }
-        for (material, layers) in mesh
-            .output
-            .greedy_materials
-            .iter()
-            .zip(&mesh.greedy_transparent)
-        {
-            stats.add_layer(&material.opaque)?;
-            for tagged in layers {
-                stats.add_layer(&tagged.layer)?;
+    fn texture(
+        &mut self,
+        batch: &mut MeshBatch,
+        key: TextureKey,
+        repeat: bool,
+        pixels: impl FnOnce() -> Result<(u32, u32, Vec<u8>), String>,
+    ) -> Result<u32, String> {
+        let next = self.textures.len() + 1;
+        match self.textures.entry(key) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let index = count(next)?;
+                let (width, height, pixels) = pixels()?;
+                batch.textures.push(Texture {
+                    index,
+                    width,
+                    height,
+                    pixels,
+                    repeat,
+                });
+                entry.insert(index);
+                Ok(index)
             }
         }
-        let (min, max) = stats.bounds();
+    }
+
+    pub(crate) fn pack_prepared(
+        &mut self,
+        mut mesh: PreparedMesh,
+        pack: Option<&ResourcePack>,
+    ) -> Result<MeshBatch, String> {
+        let mut stats = PackStats::new();
+        for (layer, _, _) in mesh.layers() {
+            stats.add_layer(layer)?;
+        }
         let (vertex_count, index_count, part_count) =
             (stats.vertex_count, stats.index_count, stats.part_count);
+        for cap in &mesh.caps {
+            stats.add_layer(&cap.layer)?;
+        }
+        let (min, max) = stats.bounds();
         let extent: [f32; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
         if extent.iter().any(|value| !value.is_finite()) {
             return Err(INVALID.into());
@@ -243,7 +374,8 @@ impl BatchPacker {
         let geometry_length = stats
             .geometry_length
             .checked_add(
-                vertex_count
+                stats
+                    .vertex_count
                     .checked_mul(vertex_stride - VERTEX_STRIDE)
                     .ok_or(INVALID)?,
             )
@@ -251,13 +383,14 @@ impl BatchPacker {
         let mut batch = MeshBatch {
             geometry: Vec::with_capacity(geometry_length),
             vertex_stride: vertex_stride as u32,
-            parts: Vec::with_capacity(part_count),
+            parts: Vec::with_capacity(stats.part_count),
+            caps: Vec::new(),
             textures: Vec::new(),
             origin: min,
             extent,
-            source_min: mesh.output.bounds.min,
-            source_max: mesh.output.bounds.max,
-            chunk_coord: mesh.output.chunk_coord,
+            source_min: mesh.bounds.min,
+            source_max: mesh.bounds.max,
+            chunk_coord: mesh.chunk_coord,
             vertex_count: count(vertex_count)?,
             index_count: count(index_count)?,
             info: PreviewInfo {
@@ -270,7 +403,7 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if part_count != 0
+        if stats.part_count != 0
             && let Some(atlas) = &mut self.atlas
             && !atlas.pixels.is_empty()
         {
@@ -283,94 +416,129 @@ impl BatchPacker {
                 repeat: false,
             });
         }
-        append_layer(
-            &mut batch,
-            mesh.output.opaque,
-            0,
-            0,
-            CutSide::None,
-            CutGroup::None,
-        )?;
-        append_layer(
-            &mut batch,
-            mesh.output.cutout,
-            0,
-            1,
-            CutSide::None,
-            CutGroup::None,
-        )?;
+        let mut lava = TaggedLayer::untagged(mesh.lava);
+        lava.liquid = Some(Liquid::Lava);
+        append_layer(&mut batch, lava, 0, 0, false)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.opaque), 0, 0, false)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.cutout), 0, 1, false)?;
         for tagged in mesh.transparent {
-            append_layer(
-                &mut batch,
-                tagged.layer,
-                0,
-                2,
-                tagged.cut_side,
-                tagged.cut_group,
-            )?;
+            append_layer(&mut batch, tagged, 0, 2, false)?;
         }
-        let mut greedy: Vec<_> = mesh
-            .output
-            .greedy_materials
-            .into_iter()
-            .zip(mesh.greedy_transparent)
-            .collect();
-        greedy.sort_unstable_by(|(a, _), (b, _)| a.texture_path.cmp(&b.texture_path));
-        for (material, layers) in greedy {
-            if material.opaque.indices.is_empty()
-                && layers.iter().all(|layer| layer.layer.indices.is_empty())
-            {
+        mesh.greedy_materials
+            .sort_unstable_by(|a, b| a.texture_path.cmp(&b.texture_path));
+        for material in mesh.greedy_materials {
+            if material.opaque.indices.is_empty() && material.transparent.is_empty() {
                 continue;
             }
-            let next = count(self.textures.len() + 1)?;
             let page = font::page(&material.texture_path);
-            let texture_index = match self.textures.entry(material.texture_path) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let (width, height, pixels) = if let Some(page) = page {
-                        (font::SIDE, font::SIDE, font::pixels(page))
-                    } else {
-                        let image = image::load_from_memory_with_format(
-                            &material.texture_png,
-                            image::ImageFormat::Png,
-                        )
-                        .map_err(|error| format!("Unable to read a block texture: {error}"))?
-                        .into_rgba8();
-                        (image.width(), image.height(), image.into_raw())
-                    };
-                    batch.textures.push(Texture {
-                        index: next,
-                        width,
-                        height,
-                        pixels,
-                        repeat: page.is_none(),
-                    });
-                    entry.insert(next);
-                    next
-                }
-            };
+            let texture_index = self.texture(
+                &mut batch,
+                TextureKey::Block(material.texture_path),
+                page.is_none(),
+                || {
+                    if let Some(page) = page {
+                        return Ok((font::SIDE, font::SIDE, font::pixels(page)));
+                    }
+                    let image = image::load_from_memory_with_format(
+                        &material.texture_png,
+                        image::ImageFormat::Png,
+                    )
+                    .map_err(|error| format!("Unable to read a block texture: {error}"))?
+                    .into_rgba8();
+                    Ok((image.width(), image.height(), image.into_raw()))
+                },
+            )?;
             append_layer(
                 &mut batch,
-                material.opaque,
+                TaggedLayer::untagged(material.opaque),
                 texture_index,
                 u32::from(page.is_some()),
-                CutSide::None,
-                CutGroup::None,
+                false,
             )?;
-            for tagged in layers {
-                append_layer(
-                    &mut batch,
-                    tagged.layer,
-                    texture_index,
-                    2,
-                    tagged.cut_side,
-                    tagged.cut_group,
-                )?;
+            for tagged in material.transparent {
+                append_layer(&mut batch, tagged, texture_index, 2, false)?;
             }
+        }
+        for cap in mesh.caps {
+            let mut tagged = TaggedLayer::untagged(cap.layer);
+            let texture_index = match cap.texture {
+                None => 0,
+                Some(TextureKey::Block(path)) => {
+                    let texture = pack
+                        .and_then(|pack| pack.get_texture(&path))
+                        .ok_or(INVALID)?;
+                    self.texture(&mut batch, TextureKey::Block(path), true, || {
+                        let frame = texture.first_frame();
+                        Ok((frame.width, frame.height, frame.pixels))
+                    })?
+                }
+                Some(TextureKey::Still(liquid)) => {
+                    tagged.liquid = Some(liquid);
+                    let path = match liquid {
+                        Liquid::Water => "block/water_still",
+                        Liquid::Lava => "block/lava_still",
+                    };
+                    if let Some(texture) = pack.and_then(|pack| pack.get_texture(path)) {
+                        self.texture(&mut batch, TextureKey::Still(liquid), true, || {
+                            Ok(still_frame(texture))
+                        })?
+                    } else {
+                        let Some(region) = crate::meshing::atlas::missing_region(&mesh.atlas)
+                        else {
+                            continue;
+                        };
+                        for uv in &mut tagged.layer.uvs {
+                            *uv = region.transform_uv(uv[0].min(1.0), uv[1].min(1.0));
+                        }
+                        0
+                    }
+                }
+            };
+            append_layer(&mut batch, tagged, texture_index, cap.alpha_mode, true)?;
         }
         batch.info.texture_count = count(self.textures.len() + 1)?;
         Ok(batch)
     }
+}
+
+/// The frame an animated texture starts on. Frame sizes follow Minecraft, and frames count
+/// row by row. Sizes or indices outside the sheet fall back to a square or the first frame.
+fn still_frame(texture: &TextureData) -> (u32, u32, Vec<u8>) {
+    let (sheet_width, sheet_height) = (texture.width, texture.height);
+    let square = sheet_width.min(sheet_height);
+    let meta = texture.animation.as_ref();
+    let (width, height) = match meta.map_or((None, None), |m| (m.frame_width, m.frame_height)) {
+        (None, None) => (square, square),
+        (width, height) => (width.unwrap_or(sheet_width), height.unwrap_or(sheet_height)),
+    };
+    let fits = (1..=sheet_width).contains(&width) && (1..=sheet_height).contains(&height);
+    let (width, height) = if fits {
+        (width, height)
+    } else {
+        (square, square)
+    };
+    let columns = sheet_width / width;
+    let first = meta
+        .and_then(|meta| meta.frames.as_ref()?.first())
+        .map_or(0, |frame| frame.index);
+    let first = if first < columns * (sheet_height / height) {
+        first
+    } else {
+        0
+    };
+    let left = (first % columns * width) as usize * 4;
+    let top = (first / columns * height) as usize;
+    let row = width as usize * 4;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for line in texture
+        .pixels
+        .chunks_exact(sheet_width as usize * 4)
+        .skip(top)
+        .take(height as usize)
+    {
+        pixels.extend_from_slice(&line[left..left + row]);
+    }
+    (width, height, pixels)
 }
 
 struct PackStats {
@@ -464,14 +632,38 @@ fn index_size(layer: &MeshLayer) -> usize {
 
 fn append_layer(
     batch: &mut MeshBatch,
-    layer: MeshLayer,
+    tagged: TaggedLayer,
     texture_index: u32,
     alpha_mode: u32,
-    cut_side: CutSide,
-    cut_group: CutGroup,
+    cap: bool,
 ) -> Result<(), String> {
+    let TaggedLayer {
+        layer,
+        cut_side,
+        cut_group,
+        liquid,
+    } = tagged;
     if layer.indices.is_empty() {
         return Ok(());
+    }
+    if cap {
+        let part = batch.parts.len();
+        for (quad, corners) in layer.positions.as_chunks::<4>().0.iter().enumerate() {
+            let layer = (corners[0][1] - 0.5).round() as i32;
+            if let Some(last) = batch.caps.last_mut()
+                && last.part == part
+                && last.layer == layer
+            {
+                last.index_count += 6;
+            } else {
+                batch.caps.push(CapRange {
+                    part,
+                    layer,
+                    first_index: count(quad * 6)?,
+                    index_count: 6,
+                });
+            }
+        }
     }
     let vertex_offset = batch.geometry.len();
     let mut min = layer.positions.first().copied().unwrap_or_default();
@@ -548,6 +740,8 @@ fn append_layer(
         texture_index,
         cut_side,
         cut_group,
+        liquid,
+        cap,
         min,
         max,
     });

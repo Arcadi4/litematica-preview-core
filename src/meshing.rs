@@ -2,9 +2,10 @@
 //!
 //! Nucleation 0.10.14 block/entity and chunk scheduling; the MIT license
 //! and copyright notice are in ThirdParty/Nucleation-LICENSE.txt.
+use crate::batch::PreparedMesh;
 use crate::sign_text::{self, SignText};
 use nucleation::meshing::player_heads::{self, PlayerProfile};
-use nucleation::meshing::{MeshConfig, MeshOutput, ResourcePackSource};
+use nucleation::meshing::{MeshConfig, ResourcePackSource};
 use nucleation::{BlockState, Entity, NbtValue, UniversalSchematic};
 use schematic_mesher::resolver::ModelResolver;
 use schematic_mesher::{
@@ -1038,7 +1039,7 @@ impl<'a> ChunkMeshes<'a> {
         std::mem::take(&mut self.atlas.pixels)
     }
 
-    pub(super) fn mesh_at(&self, index: usize) -> Result<MeshOutput, String> {
+    pub(super) fn mesh_at(&self, index: usize) -> Result<PreparedMesh, String> {
         let (coord, chunk, entities) = &self.source.chunks[index];
         let origin = self.source.origin_of(*coord);
         let bounds = if let Some(size) = self.source.chunk_size {
@@ -1088,7 +1089,7 @@ impl<'a> ChunkMeshes<'a> {
         &mut self,
         thread_count: Option<u8>,
         speed_first: bool,
-        mut consume: impl FnMut(MeshOutput) -> Result<(), String>,
+        mut consume: impl FnMut(PreparedMesh) -> Result<(), String>,
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(count) = thread_count else {
@@ -1142,7 +1143,7 @@ impl<'a> ChunkMeshes<'a> {
 }
 
 impl Iterator for ChunkMeshes<'_> {
-    type Item = Result<MeshOutput, String>;
+    type Item = Result<PreparedMesh, String>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.index == self.source.chunk_count() {
@@ -1245,6 +1246,13 @@ pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     }
     for (key, value) in &state.properties {
         input.properties.insert(key.to_string(), value.to_string());
+    }
+    // These always hold a water source, yet their states have no waterlogged property.
+    if matches!(
+        input.block_id(),
+        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column"
+    ) {
+        input.properties.insert("waterlogged".into(), "true".into());
     }
     // Java sign rotation 4 faces west. schematic-mesher 0.2.2 turns it east.
     // Convert the board and its lettering together, never wall facings.

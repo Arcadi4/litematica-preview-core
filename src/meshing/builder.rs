@@ -1,16 +1,16 @@
 //! Bounded geometry emission through schematic-mesher's public API.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::mesher::{Mesh, element::MeshBuilder, face_culler::FaceCuller, liquid};
 use schematic_mesher::resolver::{ModelResolver, StateResolver};
 use schematic_mesher::{
-    BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MeshOutput, MesherConfig,
-    ResourcePack, TextureAtlas,
+    BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MesherConfig, ResourcePack,
+    TextureAtlas,
 };
 
 use super::EntityInstance;
-use crate::batch::{CutGroup, CutSide, PreparedMesh, TaggedLayer};
+use crate::batch::{CapLayer, CutGroup, CutSide, Liquid, PreparedMesh, TaggedLayer, TextureKey};
 
 /// Greedy materials have no alpha-test layer. States that can emit a binary-alpha
 /// face remain in the atlas builder, while their opaque faces stay identical.
@@ -82,6 +82,22 @@ enum Pass {
     Atlas,
 }
 
+impl Pass {
+    fn opaque(self, mesh: &mut PreparedMesh) -> &mut MeshLayer {
+        if self == Self::Fluids {
+            &mut mesh.lava
+        } else {
+            &mut mesh.opaque
+        }
+    }
+
+    fn blended(self, layer: MeshLayer) -> TaggedLayer {
+        let mut tagged = TaggedLayer::untagged(layer);
+        tagged.liquid = (self == Self::Fluids).then_some(Liquid::Water);
+        tagged
+    }
+}
+
 /// The borrowed inputs for one mesh build, named at the call site.
 pub(crate) struct MeshParams<'a> {
     pub(crate) pack: &'a ResourcePack,
@@ -104,23 +120,15 @@ pub(crate) struct MeshParams<'a> {
     pub(crate) font: Option<&'a super::sign_board::Metrics>,
 }
 
-pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
-    Ok(build(params, false)?.0)
+pub(crate) fn mesh(params: MeshParams<'_>) -> Result<PreparedMesh, String> {
+    build(params, false, false)
 }
 
-pub(crate) fn mesh_columns(params: MeshParams<'_>) -> Result<PreparedMesh, String> {
-    let (output, transparent, greedy_transparent) = build(params, true)?;
-    Ok(PreparedMesh {
-        output,
-        transparent,
-        greedy_transparent,
-    })
+pub(crate) fn mesh_columns(params: MeshParams<'_>, caps: bool) -> Result<PreparedMesh, String> {
+    build(params, true, caps)
 }
 
-fn build(
-    params: MeshParams<'_>,
-    column_cuts: bool,
-) -> Result<(MeshOutput, Vec<TaggedLayer>, Vec<Vec<TaggedLayer>>), String> {
+fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<PreparedMesh, String> {
     let MeshParams {
         pack,
         config,
@@ -150,16 +158,16 @@ fn build(
             liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
         })
         .collect();
-    let mut output = MeshOutput {
+    let mut output = PreparedMesh {
         opaque: MeshLayer::new(),
+        lava: MeshLayer::new(),
         cutout: MeshLayer::new(),
-        transparent: MeshLayer::new(),
+        transparent: Vec::new(),
         atlas: atlas_metadata(shared_atlas),
         greedy_materials: Vec::new(),
-        animated_textures: Vec::new(),
+        caps: Vec::new(),
         bounds,
         chunk_coord: None,
-        lod_level: 0,
     };
     let mut atlas_config = config.clone();
     atlas_config.greedy_meshing = false;
@@ -198,8 +206,6 @@ fn build(
         .as_ref()
         .filter(|_| config.cull_hidden_faces)
         .map(|cuts| FaceCuller::new(pack, &cuts.context));
-    let mut transparent_layers: Vec<TaggedLayer> = Vec::new();
-    let mut greedy_transparent: Vec<Vec<TaggedLayer>> = Vec::new();
     let mut boards: Vec<(BlockPosition, usize)> = Vec::new();
     // A second builder is only needed for cutout/missing-texture states in greedy
     // mode. Finish each builder before starting the next to bound scratch memory.
@@ -214,25 +220,17 @@ fn build(
             if let Some(cuts) = &cuts {
                 main.retain(|quad| cuts.column.side(quad) == CutSide::None, true);
             }
-            append_layer(&mut output.opaque, main.opaque)?;
+            append_layer(pass.opaque(&mut output), main.opaque)?;
             append_layer(&mut output.cutout, main.cutout)?;
-            if column_cuts {
+            if pass == Pass::Fluids || column_cuts {
                 if !main.transparent.indices.is_empty() {
-                    transparent_layers.push(TaggedLayer::untagged(main.transparent));
+                    output.transparent.push(pass.blended(main.transparent));
                 }
             } else {
-                append_layer(&mut output.transparent, main.transparent)?;
+                append_blend(&mut output, main.transparent)?;
             }
-            for mut material in main.materials {
-                if column_cuts {
-                    let layer = std::mem::take(&mut material.transparent);
-                    greedy_transparent.push(if layer.indices.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![TaggedLayer::untagged(layer)]
-                    });
-                }
-                output.greedy_materials.push(material);
+            for material in main.materials {
+                output.greedy_materials.push(material.into());
             }
         }
         if let Some(cuts) = &cuts
@@ -244,15 +242,11 @@ fn build(
                 None,
             )?
         {
-            cuts.merge(
-                pass,
-                cut,
-                &passes,
-                &mut output,
-                &mut transparent_layers,
-                &mut greedy_transparent,
-            )?;
+            cuts.merge(pass, cut, &passes, &mut output)?;
         }
+    }
+    if caps && let Some(culler) = &culler {
+        output.caps = passes.caps(blocks, culler, &mut output)?;
     }
     if !entities.is_empty() {
         // The mesher builds every model around a block center; a schematic
@@ -287,10 +281,10 @@ fn build(
             append_layer(&mut output.cutout, cutout)?;
             if column_cuts {
                 if !transparent.indices.is_empty() {
-                    transparent_layers.push(TaggedLayer::untagged(transparent));
+                    output.transparent.push(TaggedLayer::untagged(transparent));
                 }
             } else {
-                append_layer(&mut output.transparent, transparent)?;
+                append_blend(&mut output, transparent)?;
             }
         }
         output.atlas = supplied;
@@ -309,28 +303,35 @@ fn build(
             );
         }
         for page in pages.into_iter().map(super::font::material) {
-            if column_cuts {
-                greedy_transparent.push(Vec::new());
-            }
-            output.greedy_materials.push(page);
+            output.greedy_materials.push(page.into());
         }
     }
     tighten_layer(&mut output.opaque);
     tighten_layer(&mut output.cutout);
-    tighten_layer(&mut output.transparent);
+    tighten_layer(&mut output.lava);
     for material in &mut output.greedy_materials {
         tighten_layer(&mut material.opaque);
-        tighten_layer(&mut material.transparent);
-    }
-    for tagged in &mut transparent_layers {
-        tighten_layer(&mut tagged.layer);
-    }
-    for layers in &mut greedy_transparent {
-        for tagged in layers {
+        for tagged in &mut material.transparent {
             tighten_layer(&mut tagged.layer);
         }
     }
-    Ok((output, transparent_layers, greedy_transparent))
+    for tagged in &mut output.transparent {
+        tighten_layer(&mut tagged.layer);
+    }
+    Ok(output)
+}
+
+fn append_blend(output: &mut PreparedMesh, layer: MeshLayer) -> Result<(), String> {
+    if !layer.indices.is_empty() {
+        if let Some(last) = output.transparent.last_mut()
+            && last.liquid.is_none()
+        {
+            append_layer(&mut last.layer, layer)?;
+        } else {
+            output.transparent.push(TaggedLayer::untagged(layer));
+        }
+    }
+    Ok(())
 }
 
 /// Inputs shared by every builder pass of one build.
@@ -476,6 +477,282 @@ impl Passes<'_> {
             materials,
         }))
     }
+
+    fn caps(
+        &self,
+        blocks: &[(BlockPosition, u32)],
+        culler: &FaceCuller<'_>,
+        output: &mut PreparedMesh,
+    ) -> Result<Vec<CapLayer>, String> {
+        let Some(&(first, _)) = blocks.first() else {
+            return Ok(Vec::new());
+        };
+        let mut min = [first.x, first.z];
+        let mut max = min;
+        let mut samples = Vec::new();
+        let mut slots = vec![usize::MAX; self.palette.len()];
+        for &(pos, state) in blocks {
+            min = [min[0].min(pos.x), min[1].min(pos.z)];
+            max = [max[0].max(pos.x), max[1].max(pos.z)];
+            let slot = &mut slots[state as usize];
+            if *slot == usize::MAX
+                && !matches!(self.wet[state as usize], Wet::Fluid)
+                && culler.should_cull(pos, Direction::Up)
+            {
+                // Separate sample planes keep one unshaded top per palette state.
+                *slot = samples.len();
+                samples.push((BlockPosition::new(0, *slot as i32 * 2, 0), state));
+            }
+        }
+        let mut layers = vec![
+            CapLayer {
+                layer: MeshLayer::new(),
+                alpha_mode: 2,
+                texture: Some(TextureKey::Still(Liquid::Water)),
+            },
+            CapLayer {
+                layer: MeshLayer::new(),
+                alpha_mode: 0,
+                texture: Some(TextureKey::Still(Liquid::Lava)),
+            },
+        ];
+        let mut tops = vec![Vec::new(); samples.len()];
+        for pass in [Pass::Greedy, Pass::Atlas] {
+            let Some(mut mesh) = self.run(pass, None, &samples, &mut output.atlas, None)? else {
+                continue;
+            };
+            let mut capture = |layer, texture, alpha| {
+                capture_tops(layer, texture, alpha, &mut tops, &mut layers);
+            };
+            capture(mesh.opaque, None, 0);
+            capture(mesh.cutout, None, 1);
+            capture(mesh.transparent, None, 2);
+            mesh.materials
+                .sort_unstable_by(|a, b| a.texture_path.cmp(&b.texture_path));
+            for material in mesh.materials {
+                if material.opaque.indices.is_empty() {
+                    capture(
+                        material.transparent,
+                        Some(TextureKey::Block(material.texture_path)),
+                        2,
+                    );
+                } else {
+                    capture(
+                        material.opaque,
+                        Some(TextureKey::Block(material.texture_path)),
+                        0,
+                    );
+                }
+            }
+        }
+        let visible = if samples.is_empty() {
+            FxHashSet::default()
+        } else {
+            visible_tops(output, culler)
+        };
+        let width = (max[0] - min[0] + 1) as usize;
+        let cells = width * (max[1] - min[1] + 1) as usize;
+        let mut dry = Vec::new();
+        let mut fluids = Vec::new();
+        let mut water = self.config.tint_provider.colors().water;
+        water[3] = 0.8;
+        for row in blocks.chunk_by(|a, b| a.0.y == b.0.y) {
+            let y = row[0].0.y;
+            for &(pos, state) in row {
+                let cell = (pos.z - min[1]) as usize * width + (pos.x - min[0]) as usize;
+                let state = state as usize;
+                if !matches!(self.wet[state], Wet::Dry) {
+                    let lava = self.palette[state].block_id() == "lava";
+                    let submerged = self
+                        .liquids
+                        .and_then(|map| map.get(&pos.neighbor(Direction::Up)))
+                        .is_some_and(|above| lava == (above.block_id() == "lava"));
+                    // The mesher skips an enclosed cell, surface included. An opaque host
+                    // that fills the cut plane covers its water.
+                    let enclosed = || {
+                        self.config.cull_occluded_blocks
+                            && culler.is_fully_occluded(pos)
+                            && !tops.get(slots[state]).is_some_and(|faces| {
+                                faces.iter().any(|face| face.hides_water(&layers))
+                            })
+                    };
+                    if submerged || enclosed() {
+                        fluids.resize(cells, None);
+                        fluids[cell] = Some(CapTile {
+                            part: usize::from(lava),
+                            color: if lava { [1.0; 4] } else { water },
+                        });
+                    }
+                }
+                if let Some(faces) = tops.get(slots[state])
+                    && culler.should_cull(pos, Direction::Up)
+                {
+                    for face in faces {
+                        let part = face.part;
+                        let repeat = layers[part].texture.is_some();
+                        if !repeat || !visible.is_empty() {
+                            let mut quad = face.quad;
+                            for p in &mut quad.positions {
+                                p[0] += pos.x as f32;
+                                p[1] += y as f32;
+                                p[2] += pos.z as f32;
+                            }
+                            if visible.contains(&quad.top_bounds().map(f32::to_bits)) {
+                                continue;
+                            }
+                            if !repeat {
+                                quad.push(&mut layers[part].layer, &face.pattern);
+                                continue;
+                            }
+                        }
+                        dry.resize(cells, None);
+                        dry[cell] = Some(CapTile {
+                            part,
+                            color: face.quad.colors[0],
+                        });
+                    }
+                }
+            }
+            for mask in [&mut dry, &mut fluids] {
+                merge_caps(mask, width, min, y, &mut layers);
+                mask.clear();
+            }
+        }
+        layers.retain(|cap| !cap.layer.indices.is_empty());
+        Ok(layers)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapFace {
+    part: usize,
+    quad: Quad,
+    pattern: [u32; 6],
+}
+
+impl CapFace {
+    fn hides_water(&self, layers: &[CapLayer]) -> bool {
+        layers[self.part].alpha_mode == 0 && self.quad.top_bounds() == [-0.5, 0.5, -0.5, 0.5, 0.5]
+    }
+}
+
+fn capture_tops(
+    layer: MeshLayer,
+    texture: Option<TextureKey>,
+    alpha_mode: u32,
+    tops: &mut [Vec<CapFace>],
+    layers: &mut Vec<CapLayer>,
+) {
+    let Some(count) = quad_layout(&layer) else {
+        return;
+    };
+    let part = layers
+        .iter()
+        .position(|l| l.texture == texture && l.alpha_mode == alpha_mode)
+        .unwrap_or_else(|| {
+            layers.push(CapLayer {
+                layer: MeshLayer::new(),
+                alpha_mode,
+                texture,
+            });
+            layers.len() - 1
+        });
+    for index in 0..count {
+        let base = index * 4;
+        let mut quad = Quad::read(&layer, base);
+        let slot = ((quad.positions[0][1] - 0.5) * 0.5).round() as usize;
+        if slot >= tops.len() || !quad.is_top(slot as f32 * 2.0 + 0.5) {
+            continue;
+        }
+        for position in &mut quad.positions {
+            position[1] = 0.5;
+        }
+        quad.normals = [[0.0, 1.0, 0.0]; 4];
+        tops[slot].push(CapFace {
+            part,
+            quad,
+            pattern: std::array::from_fn(|i| layer.indices[index * 6 + i] - base as u32),
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CapTile {
+    part: usize,
+    color: [f32; 4],
+}
+
+fn merge_caps(
+    mask: &mut [Option<CapTile>],
+    width: usize,
+    min: [i32; 2],
+    y: i32,
+    layers: &mut [CapLayer],
+) {
+    for start in 0..mask.len() {
+        let Some(tile) = mask[start] else { continue };
+        let mut w = 1;
+        while start % width + w < width && mask[start + w] == Some(tile) {
+            w += 1;
+        }
+        let mut h = 0;
+        for row in mask[start..].chunks_mut(width) {
+            if row.len() < w || !row[..w].iter().all(|&cell| cell == Some(tile)) {
+                break;
+            }
+            row[..w].fill(None);
+            h += 1;
+        }
+        let x = (min[0] + (start % width) as i32) as f32 - 0.5;
+        let z = (min[1] + (start / width) as i32) as f32 - 0.5;
+        let y = y as f32 + 0.5;
+        let (w, h) = (w as f32, h as f32);
+        Quad {
+            positions: [[x, y, z], [x + w, y, z], [x + w, y, z + h], [x, y, z + h]],
+            normals: [[0.0, 1.0, 0.0]; 4],
+            uvs: [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
+            colors: [tile.color; 4],
+        }
+        .push(&mut layers[tile.part].layer, &[0, 3, 2, 0, 2, 1]);
+    }
+}
+
+// A model may omit cullface even on its upper boundary. Liquid surfaces do not count: they can
+// be hidden, and high water reaches the same plane as its host.
+fn visible_tops(mesh: &PreparedMesh, culler: &FaceCuller<'_>) -> FxHashSet<[u32; 5]> {
+    let mut visible = FxHashSet::default();
+    for (layer, texture, _) in mesh.dry_layers() {
+        for index in 0..layer.positions.len() / 4 {
+            let base = index * 4;
+            if layer.normals[base][1] < 0.9999 {
+                continue;
+            }
+            let quad = Quad::read(layer, base);
+            let y = (quad.positions[0][1] - 0.5).round() as i32;
+            if !quad.is_top(y as f32 + 0.5) {
+                continue;
+            }
+            let bounds @ [x0, x1, z0, z1, plane] = quad.top_bounds();
+            if texture == 0 {
+                let x = ((x0 + x1) * 0.5).round() as i32;
+                let z = ((z0 + z1) * 0.5).round() as i32;
+                if culler.should_cull(BlockPosition::new(x, y, z), Direction::Up) {
+                    visible.insert(bounds.map(f32::to_bits));
+                }
+                continue;
+            }
+            for z in (z0 + 0.5) as i32..(z1 + 0.5) as i32 {
+                for x in (x0 + 0.5) as i32..(x1 + 0.5) as i32 {
+                    if culler.should_cull(BlockPosition::new(x, y, z), Direction::Up) {
+                        let (x, z) = (x as f32, z as f32);
+                        visible
+                            .insert([x - 0.5, x + 0.5, z - 0.5, z + 0.5, plane].map(f32::to_bits));
+                    }
+                }
+            }
+        }
+    }
+    visible
 }
 
 /// Inclusive horizontal block range of the meshed column.
@@ -617,24 +894,17 @@ impl<'s> ColumnCuts<'s> {
         pass: Pass,
         mut cut: PassOutput,
         passes: &Passes<'_>,
-        output: &mut MeshOutput,
-        transparent_layers: &mut Vec<TaggedLayer>,
-        greedy_transparent: &mut Vec<Vec<TaggedLayer>>,
+        output: &mut PreparedMesh,
     ) -> Result<(), String> {
         cut.retain(|quad| self.column.side(quad) != CutSide::None, false);
         if pass == Pass::Fluids {
             self.restore_fluid_walls(passes, &output.atlas, &mut cut);
         }
-        append_layer(&mut output.opaque, cut.opaque)?;
+        append_layer(pass.opaque(output), cut.opaque)?;
         append_layer(&mut output.cutout, cut.cutout)?;
-        let groups = if pass == Pass::Fluids {
-            &self.fluid_groups
-        } else {
-            &self.dry_groups
-        };
-        transparent_layers.extend(self.split(cut.transparent, groups));
+        output.transparent.extend(self.split(cut.transparent, pass));
         for mut material in cut.materials {
-            let layers = self.split(std::mem::take(&mut material.transparent), groups);
+            let layers = self.split(std::mem::take(&mut material.transparent), pass);
             match output
                 .greedy_materials
                 .iter()
@@ -642,11 +912,12 @@ impl<'s> ColumnCuts<'s> {
             {
                 Some(index) => {
                     append_layer(&mut output.greedy_materials[index].opaque, material.opaque)?;
-                    greedy_transparent[index].extend(layers);
+                    output.greedy_materials[index].transparent.extend(layers);
                 }
                 None => {
+                    let mut material = crate::batch::PreparedMaterial::from(material);
+                    material.transparent = layers;
                     output.greedy_materials.push(material);
-                    greedy_transparent.push(layers);
                 }
             }
         }
@@ -655,20 +926,21 @@ impl<'s> ColumnCuts<'s> {
 
     /// Splits blended cut faces into one part per side and cull group, each
     /// quad covering one edge cell. Faces without a grouped cell stay whole.
-    fn split(
-        &self,
-        layer: MeshLayer,
-        groups: &FxHashMap<BlockPosition, CutGroup>,
-    ) -> Vec<TaggedLayer> {
+    fn split(&self, layer: MeshLayer, pass: Pass) -> Vec<TaggedLayer> {
+        let groups = if pass == Pass::Fluids {
+            &self.fluid_groups
+        } else {
+            &self.dry_groups
+        };
         if layer.indices.is_empty() {
             return Vec::new();
         }
         if groups.is_empty() {
-            return vec![TaggedLayer::untagged(layer)];
+            return vec![pass.blended(layer)];
         }
         let Some(quads) = quad_layout(&layer) else {
             debug_assert!(false, "schematic-mesher emitted shared quad vertices");
-            return vec![TaggedLayer::untagged(layer)];
+            return vec![pass.blended(layer)];
         };
         let mut kept = MeshLayer::new();
         let mut cuts: std::collections::BTreeMap<(CutSide, CutGroup), MeshLayer> =
@@ -703,14 +975,14 @@ impl<'s> ColumnCuts<'s> {
         }
         let mut result = Vec::with_capacity(cuts.len() + 1);
         if !kept.indices.is_empty() {
-            result.push(TaggedLayer::untagged(kept));
+            result.push(pass.blended(kept));
         }
         result.extend(
             cuts.into_iter()
                 .map(|((cut_side, cut_group), layer)| TaggedLayer {
-                    layer,
                     cut_side,
                     cut_group,
+                    ..pass.blended(layer)
                 }),
         );
         result
@@ -939,6 +1211,23 @@ impl Quad {
             uvs: std::array::from_fn(|i| layer.uvs[base + i]),
             colors: std::array::from_fn(|i| layer.colors[base + i]),
         }
+    }
+
+    fn is_top(&self, y: f32) -> bool {
+        self.normals.iter().all(|n| n[1] > 0.9999)
+            && self.positions.iter().all(|p| (p[1] - y).abs() < 0.0001)
+    }
+
+    fn top_bounds(&self) -> [f32; 5] {
+        let [x, y, z] = self.positions[0];
+        let mut bounds = [x, x, z, z, (y - 0.5).round() + 0.5];
+        for &[x, _, z] in &self.positions[1..] {
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].max(x);
+            bounds[2] = bounds[2].min(z);
+            bounds[3] = bounds[3].max(z);
+        }
+        bounds
     }
 
     /// The `steps[0]` by `steps[1]` unit cells of this quad, row by row.

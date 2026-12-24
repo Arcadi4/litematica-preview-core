@@ -1,5 +1,4 @@
 use super::*;
-use crate::parts;
 use nucleation::block_entity::BlockEntity;
 use nucleation::nbt::{NbtMap, NbtValue as NbtMapValue};
 
@@ -8,8 +7,8 @@ mod signs;
 use fixtures::schematic;
 pub(crate) use fixtures::test_pack;
 
-fn area(mesh: &MeshOutput) -> f64 {
-    parts(mesh)
+fn area(mesh: &PreparedMesh) -> f64 {
+    mesh.layers()
         .flat_map(|(layer, _, _)| {
             layer.indices.as_chunks::<3>().0.iter().map(move |indices| {
                 let a = layer.positions[indices[0] as usize];
@@ -31,9 +30,9 @@ fn area(mesh: &MeshOutput) -> f64 {
 type VertexSignature = [i32; 10];
 type TriangleSignature = (u32, [VertexSignature; 3]);
 
-fn triangles(mesh: &MeshOutput) -> Vec<TriangleSignature> {
+fn triangles(mesh: &PreparedMesh) -> Vec<TriangleSignature> {
     let mut result = Vec::new();
-    for (layer, _, alpha) in parts(mesh) {
+    for (layer, _, alpha) in mesh.layers() {
         for indices in layer.indices.as_chunks::<3>().0 {
             let mut vertices = [[0; 10]; 3];
             for (slot, &index) in vertices.iter_mut().zip(indices) {
@@ -124,7 +123,7 @@ fn adjacent_core_blocks_have_no_hidden_boundary_faces_with_greedy() {
                     .iter()
                     .any(|m| !m.opaque.indices.is_empty())
             );
-            for (layer, _, _) in parts(&mesh) {
+            for (layer, _, _) in mesh.layers() {
                 for indices in layer.indices.as_chunks::<3>().0 {
                     assert!(
                         !indices
@@ -149,10 +148,11 @@ fn corner_halo_preserves_boundary_ambient_occlusion() {
         (0, 1, 0, "minecraft:stone"),
     ]);
     let config = MeshConfig::new().with_greedy_meshing(false);
-    let whole = schematic.to_mesh(&pack, &config).unwrap();
+    let whole = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
     let unshaded = schematic
         .to_mesh(&pack, &config.clone().with_ambient_occlusion(false))
-        .unwrap();
+        .unwrap()
+        .into();
     assert_ne!(
         triangles(&whole),
         triangles(&unshaded),
@@ -188,9 +188,9 @@ fn liquid_diagonal_above_and_transparency_match_whole_geometry() {
         &BlockState::new("minecraft:water").with_property("level", "5"),
     );
     let config = MeshConfig::new().with_greedy_meshing(false);
-    let whole = schematic.to_mesh(&pack, &config).unwrap();
-    assert!(parts(&whole).any(|(_, _, alpha)| alpha == 1));
-    assert!(parts(&whole).any(|(_, _, alpha)| alpha == 2));
+    let whole = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
+    assert!(whole.layers().any(|(_, _, alpha)| alpha == 1));
+    assert!(whole.layers().any(|(_, _, alpha)| alpha == 2));
     let mut actual = Vec::new();
     with_meshes(schematic, &pack, &config, Some(1), |chunks| {
         for mesh in chunks {
@@ -221,8 +221,9 @@ fn host_cut_groups_match_in_column_transparent_culling() {
     for &left in &names {
         for &right in &names {
             let schematic = schematic(&[(0, 0, 0, left), (1, 0, 0, right)]);
-            let mesh = schematic.to_mesh(&pack, &config).unwrap();
-            let internal_faces = parts(&mesh)
+            let mesh = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
+            let internal_faces = mesh
+                .layers()
                 .filter(|(_, _, alpha)| *alpha == 2)
                 .flat_map(|(layer, _, _)| {
                     layer
@@ -292,7 +293,7 @@ fn dynamic_particles_entities_and_position_keys_keep_one_atlas_layout() {
             }
             if mesh.chunk_coord == Some((3, 0, 0)) {
                 let region = atlas.get_region("__missing__").unwrap();
-                for (layer, _, _) in parts(&mesh) {
+                for (layer, _, _) in mesh.layers() {
                     assert!(layer.uvs.iter().all(|uv| uv[0] >= region.u_min
                         && uv[0] <= region.u_max
                         && uv[1] >= region.v_min
@@ -328,7 +329,7 @@ fn atlas_pixels_reach_the_host_once_and_batches_keep_only_metadata() {
             );
             assert_eq!(mesh.atlas.width, chunks.atlas_width());
             assert_eq!(mesh.atlas.height, chunks.atlas_height());
-            assert!(parts(&mesh).next().is_some());
+            assert!(!mesh.is_empty());
         }
     });
 }
@@ -348,8 +349,8 @@ fn greedy_mode_keeps_cutouts_and_repeat_uvs() {
     let mesh = with_meshes(schematic, &pack, &config, Some(64), |chunks| {
         chunks.next().unwrap().unwrap()
     });
-    assert!(parts(&mesh).any(|(_, _, alpha)| alpha == 1));
-    assert!(parts(&mesh).any(|(_, _, alpha)| alpha == 2));
+    assert!(mesh.layers().any(|(_, _, alpha)| alpha == 1));
+    assert!(mesh.layers().any(|(_, _, alpha)| alpha == 2));
     assert!(
         mesh.greedy_materials
             .iter()
@@ -372,7 +373,7 @@ fn overlapping_regions_and_colocated_entities_keep_all_geometry() {
     ));
     schematic.other_regions.insert("overlap".into(), overlap);
     let config = MeshConfig::new().with_greedy_meshing(false);
-    let expected = schematic.to_mesh(&pack, &config).unwrap();
+    let expected = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
     let mut actual = Vec::new();
     with_meshes(schematic, &pack, &config, Some(1), |chunks| {
         for mesh in chunks {
@@ -693,10 +694,10 @@ fn armor_stand_pose_and_equipment_survive_native_meshing() {
     );
     posed.default_region.entities = vec![entity];
     let config = MeshConfig::new().with_greedy_meshing(false);
-    let expected = posed.to_mesh(&pack, &config).unwrap();
+    let expected = PreparedMesh::from(posed.to_mesh(&pack, &config).unwrap());
     assert_ne!(
         triangles(&expected),
-        triangles(&plain.to_mesh(&pack, &config).unwrap())
+        triangles(&plain.to_mesh(&pack, &config).unwrap().into())
     );
     let mut actual = Vec::new();
     with_meshes(posed, &pack, &config, Some(1), |chunks| {
@@ -843,7 +844,7 @@ fn unseparated_mesh_preserves_full_context_materials_and_shared_atlas() {
         (63, 3, 0, "minecraft:glass"),
     ]);
     let config = MeshConfig::new().with_greedy_meshing(false);
-    let expected = schematic.to_mesh(&pack, &config).unwrap();
+    let expected = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
     with_meshes(schematic, &pack, &config, None, |chunks| {
         assert_eq!(chunks.batch_count(), 1);
         let atlas = chunks.atlas.clone();
@@ -857,8 +858,8 @@ fn unseparated_mesh_preserves_full_context_materials_and_shared_atlas() {
             (atlas.width, atlas.height)
         );
         assert_eq!(actual.atlas.regions.len(), atlas.regions.len());
-        assert!(parts(&actual).any(|(_, _, alpha)| alpha == 1));
-        assert!(parts(&actual).any(|(_, _, alpha)| alpha == 2));
+        assert!(actual.layers().any(|(_, _, alpha)| alpha == 1));
+        assert!(actual.layers().any(|(_, _, alpha)| alpha == 2));
     });
 }
 
@@ -1054,7 +1055,7 @@ fn block_geometry(source: &CompactBlocks, block: (i32, i32, i32)) -> Vec<[f32; 3
     };
     let mut points = Vec::new();
     while let Some(mesh) = meshes.next().transpose().unwrap() {
-        for (layer, _, _) in parts(&mesh) {
+        for (layer, _, _) in mesh.layers() {
             for triangle in layer.indices.as_chunks::<3>().0 {
                 let vertices = [
                     offset(&layer.positions[triangle[0] as usize]),
@@ -1211,34 +1212,37 @@ fn fluids_precede_panes_in_the_blended_layer() {
         BlockState::new("minecraft:water"),
         BlockState::new("minecraft:stone").with_property("waterlogged", "true"),
     ] {
-        let mut schematic =
-            schematic(&[(0, 0, 0, "minecraft:glass"), (4, 0, 0, "minecraft:glass")]);
+        let mut schematic = schematic(&[
+            (0, 0, 0, "minecraft:glass"),
+            (4, 0, 0, "minecraft:glass"),
+            (6, 0, 0, "minecraft:lava"),
+            (8, 0, 0, "minecraft:stone"),
+        ]);
         schematic.set_block(2, 0, 0, &host);
         let config = MeshConfig::new().with_greedy_meshing(false);
         with_meshes(schematic, &pack, &config, None, |chunks| {
             let mesh = chunks.next().unwrap().unwrap();
-            let layer = &mesh.transparent;
-            let is_water: Vec<bool> = layer
-                .indices
-                .as_chunks::<3>()
-                .0
+            let batch = crate::batch::BatchPacker::new(None, 5, 0, f32::INFINITY)
+                .pack(mesh)
+                .unwrap();
+            let mut blended = batch.parts.iter().filter(|part| part.alpha_mode == 2);
+            let water = blended.next().unwrap();
+            assert_eq!(water.liquid, Some(crate::Liquid::Water), "{}", host.name);
+            assert_eq!((water.min[0], water.max[0]), (1.5, 2.5));
+            let glass = blended.next().unwrap();
+            assert_eq!(glass.liquid, None);
+            assert_eq!((glass.min[0], glass.max[0]), (-0.5, 4.5));
+            assert!(blended.next().is_none());
+            let lava = batch
+                .parts
                 .iter()
-                .map(|triangle| {
-                    let x = triangle
-                        .iter()
-                        .map(|&index| layer.positions[index as usize][0])
-                        .sum::<f32>()
-                        / 3.0;
-                    (1.5..2.5).contains(&x)
-                })
-                .collect();
-            let last_water = is_water.iter().rposition(|&water| water).unwrap();
-            let first_pane = is_water.iter().position(|&water| !water).unwrap();
-            assert!(
-                last_water < first_pane,
-                "{}: water draws after a pane",
-                host.name
-            );
+                .find(|part| part.liquid == Some(crate::Liquid::Lava))
+                .unwrap();
+            assert_eq!(lava.alpha_mode, 0);
+            assert_eq!((lava.min[0], lava.max[0]), (5.5, 6.5));
+            assert!(batch.parts.iter().any(|part| {
+                part.liquid.is_none() && part.alpha_mode == 0 && part.max[0] == 8.5
+            }));
         });
     }
 }
@@ -1594,7 +1598,7 @@ fn overlong_board_text_stops_at_the_board_edge() {
                 .atlas
                 .get_region(super::sign_board::FONT_TILE)
                 .expect("the font tile reaches the mesh atlas");
-            for (layer, _, _) in parts(&mesh) {
+            for (layer, _, _) in mesh.layers() {
                 for triangle in layer.indices.as_chunks::<3>().0 {
                     let vertices: [[f32; 3]; 3] =
                         std::array::from_fn(|slot| layer.positions[triangle[slot] as usize]);
@@ -1712,7 +1716,7 @@ fn board_text_uses_vanilla_ink_and_outline_colors() {
             let Some(font) = mesh.atlas.get_region(super::sign_board::FONT_TILE) else {
                 continue;
             };
-            for (layer, _, _) in parts(&mesh) {
+            for (layer, _, _) in mesh.layers() {
                 for indices in layer.indices.as_chunks::<3>().0 {
                     let inside = indices.iter().all(|&index| {
                         let uv = layer.uvs[index as usize];
