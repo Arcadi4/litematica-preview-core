@@ -567,14 +567,14 @@ impl Passes<'_> {
                         .liquids
                         .and_then(|map| map.get(&pos.neighbor(Direction::Up)))
                         .is_some_and(|above| lava == (above.block_id() == "lava"));
-                    // The mesher skips an enclosed cell, surface included. A host that fills
-                    // the cut plane covers its water.
+                    // The mesher skips an enclosed cell, surface included. An opaque host
+                    // that fills the cut plane covers its water.
                     let enclosed = || {
                         self.config.cull_occluded_blocks
                             && culler.is_fully_occluded(pos)
-                            && !tops
-                                .get(slots[state])
-                                .is_some_and(|faces| faces.iter().any(CapFace::fills_cell))
+                            && !tops.get(slots[state]).is_some_and(|faces| {
+                                faces.iter().any(|face| face.hides_water(&layers))
+                            })
                     };
                     if submerged || enclosed() {
                         fluids.resize(cells, None);
@@ -631,8 +631,8 @@ struct CapFace {
 }
 
 impl CapFace {
-    fn fills_cell(&self) -> bool {
-        self.quad.top_bounds() == [-0.5, 0.5, -0.5, 0.5, 0.5]
+    fn hides_water(&self, layers: &[CapLayer]) -> bool {
+        layers[self.part].alpha_mode == 0 && self.quad.top_bounds() == [-0.5, 0.5, -0.5, 0.5, 0.5]
     }
 }
 

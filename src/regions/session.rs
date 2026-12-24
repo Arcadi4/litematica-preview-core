@@ -1107,13 +1107,17 @@ mod tests {
                 (ordinary, caps)
             };
             assert_eq!(surfaces(&blocks), (false, vec![(1, 6)]), "{name}");
-            blocks[0].1 = "minecraft:packed_ice[waterlogged=true]";
-            assert_eq!(
-                surfaces(&blocks),
-                (false, Vec::new()),
-                "a full host hides it"
-            );
-            blocks[0].1 = name;
+            if liquid == Liquid::Water {
+                for (host, caps) in [
+                    ("minecraft:stone[waterlogged=true]", vec![]),
+                    ("minecraft:oak_leaves[waterlogged=true]", vec![(1, 6)]),
+                    ("minecraft:packed_ice[waterlogged=true]", vec![(1, 6)]),
+                ] {
+                    blocks[0].1 = host;
+                    assert_eq!(surfaces(&blocks), (false, caps), "{host}");
+                }
+                blocks[0].1 = name;
+            }
             blocks.pop();
             assert_eq!(
                 surfaces(&blocks),
