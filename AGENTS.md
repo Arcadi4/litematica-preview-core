@@ -98,5 +98,8 @@ There is no Node.js tooling; every task is a cargo command.
   one quad per edge cell (front and back for fluids) and tagged with
   `CutSide`/`CutGroup`. Hosts hide a cell when the resident neighbour has the
   same group on the opposite side.
+  With `caps` enabled, cap parts follow ordinary parts. Their layer ranges
+  cover only hidden tops. Bounds and resident bytes include them, but geometry
+  counts do not. Water and lava never share parts with dry geometry.
 - `panic = "unwind"` is required: hosts recover from a panic in this crate, so a
   malformed schematic must not terminate their process or poison a cached pack.

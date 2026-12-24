@@ -3,7 +3,8 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use nucleation::meshing::MeshLayer;
 use schematic_mesher::mesh_output::GreedyMaterialOutput;
-use schematic_mesher::{BoundingBox, TextureAtlas};
+use schematic_mesher::resource_pack::TextureData;
+use schematic_mesher::{BoundingBox, ResourcePack, TextureAtlas};
 
 use crate::{PreviewInfo, meshing::font};
 
@@ -47,6 +48,16 @@ pub enum Liquid {
     Lava,
 }
 
+/// The faces of one source block layer inside a cap part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapRange {
+    pub part: usize,
+    pub layer: i32,
+    /// Offset in indices from the start of this part.
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
 /// A draw into a batch's packed geometry. Offsets are measured in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshPart {
@@ -66,6 +77,8 @@ pub struct MeshPart {
     pub cut_group: CutGroup,
     /// Set for fluid geometry, including the water of waterlogged blocks.
     pub liquid: Option<Liquid>,
+    /// Hidden top faces. Draw only the layers a cut exposes; see [`MeshBatch::caps`].
+    pub cap: bool,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,
     /// the same space as the batch `origin`/`extent` convention.
     pub min: [f32; 3],
@@ -91,6 +104,8 @@ pub struct MeshBatch {
     /// 28: float3 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
     pub vertex_stride: u32,
     pub parts: Vec<MeshPart>,
+    /// Sorted by part and layer. All cap parts follow the ordinary geometry.
+    pub caps: Vec<CapRange>,
     pub textures: Vec<Texture>,
     pub origin: [f32; 3],
     pub extent: [f32; 3],
@@ -98,6 +113,7 @@ pub struct MeshBatch {
     pub source_min: [f32; 3],
     pub source_max: [f32; 3],
     pub chunk_coord: Option<(i32, i32, i32)>,
+    /// Vertex, index, triangle and part counts exclude caps. Bounds include them.
     pub vertex_count: u32,
     pub index_count: u32,
     /// Geometry statistics describe this batch. Block counts describe the
@@ -150,12 +166,25 @@ impl From<GreedyMaterialOutput> for PreparedMaterial {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum TextureKey {
+    Block(String),
+    Still(Liquid),
+}
+
+pub(crate) struct CapLayer {
+    pub(crate) layer: MeshLayer,
+    pub(crate) alpha_mode: u32,
+    pub(crate) texture: Option<TextureKey>,
+}
+
 pub(crate) struct PreparedMesh {
     pub(crate) opaque: MeshLayer,
     pub(crate) lava: MeshLayer,
     pub(crate) cutout: MeshLayer,
     pub(crate) transparent: Vec<TaggedLayer>,
     pub(crate) greedy_materials: Vec<PreparedMaterial>,
+    pub(crate) caps: Vec<CapLayer>,
     pub(crate) atlas: TextureAtlas,
     pub(crate) bounds: BoundingBox,
     pub(crate) chunk_coord: Option<(i32, i32, i32)>,
@@ -174,6 +203,7 @@ impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            caps: Vec::new(),
             atlas: output.atlas,
             bounds: output.bounds,
             chunk_coord: output.chunk_coord,
@@ -203,7 +233,7 @@ impl PreparedMesh {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.layers().next().is_none()
+        self.caps.is_empty() && self.layers().next().is_none()
     }
 }
 
@@ -211,7 +241,7 @@ pub(crate) struct BatchPacker {
     atlas: Option<Texture>,
     // A stream borrows one immutable resource pack. A texture path therefore
     // identifies the same image across chunks, without retaining PNGs or pixels.
-    textures: HashMap<String, u32>,
+    textures: HashMap<TextureKey, u32>,
     block_count: i64,
     block_entity_count: i64,
     max_quantized_extent: f32,
@@ -244,13 +274,13 @@ impl BatchPacker {
     }
 
     pub(crate) fn pack(&mut self, mesh: impl Into<PreparedMesh>) -> Result<MeshBatch, String> {
-        self.pack_prepared(mesh.into())
+        self.pack_prepared(mesh.into(), None)
     }
 
     fn texture(
         &mut self,
         batch: &mut MeshBatch,
-        key: String,
+        key: TextureKey,
         repeat: bool,
         pixels: impl FnOnce() -> Result<(u32, u32, Vec<u8>), String>,
     ) -> Result<u32, String> {
@@ -273,13 +303,20 @@ impl BatchPacker {
         }
     }
 
-    pub(crate) fn pack_prepared(&mut self, mut mesh: PreparedMesh) -> Result<MeshBatch, String> {
+    pub(crate) fn pack_prepared(
+        &mut self,
+        mut mesh: PreparedMesh,
+        pack: Option<&ResourcePack>,
+    ) -> Result<MeshBatch, String> {
         let mut stats = PackStats::new();
         for (layer, _, _) in mesh.layers() {
             stats.add_layer(layer)?;
         }
         let (vertex_count, index_count, part_count) =
             (stats.vertex_count, stats.index_count, stats.part_count);
+        for cap in &mesh.caps {
+            stats.add_layer(&cap.layer)?;
+        }
         let (min, max) = stats.bounds();
         let extent: [f32; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
         if extent.iter().any(|value| !value.is_finite()) {
@@ -298,7 +335,8 @@ impl BatchPacker {
         let geometry_length = stats
             .geometry_length
             .checked_add(
-                vertex_count
+                stats
+                    .vertex_count
                     .checked_mul(vertex_stride - VERTEX_STRIDE)
                     .ok_or(INVALID)?,
             )
@@ -306,7 +344,8 @@ impl BatchPacker {
         let mut batch = MeshBatch {
             geometry: Vec::with_capacity(geometry_length),
             vertex_stride: vertex_stride as u32,
-            parts: Vec::with_capacity(part_count),
+            parts: Vec::with_capacity(stats.part_count),
+            caps: Vec::new(),
             textures: Vec::new(),
             origin: min,
             extent,
@@ -325,7 +364,7 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if part_count != 0
+        if stats.part_count != 0
             && let Some(atlas) = &mut self.atlas
             && !atlas.pixels.is_empty()
         {
@@ -340,11 +379,11 @@ impl BatchPacker {
         }
         let mut lava = TaggedLayer::untagged(mesh.lava);
         lava.liquid = Some(Liquid::Lava);
-        append_layer(&mut batch, lava, 0, 0)?;
-        append_layer(&mut batch, TaggedLayer::untagged(mesh.opaque), 0, 0)?;
-        append_layer(&mut batch, TaggedLayer::untagged(mesh.cutout), 0, 1)?;
+        append_layer(&mut batch, lava, 0, 0, false)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.opaque), 0, 0, false)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.cutout), 0, 1, false)?;
         for tagged in mesh.transparent {
-            append_layer(&mut batch, tagged, 0, 2)?;
+            append_layer(&mut batch, tagged, 0, 2, false)?;
         }
         mesh.greedy_materials
             .sort_unstable_by(|a, b| a.texture_path.cmp(&b.texture_path));
@@ -353,8 +392,11 @@ impl BatchPacker {
                 continue;
             }
             let page = font::page(&material.texture_path);
-            let texture_index =
-                self.texture(&mut batch, material.texture_path, page.is_none(), || {
+            let texture_index = self.texture(
+                &mut batch,
+                TextureKey::Block(material.texture_path),
+                page.is_none(),
+                || {
                     if let Some(page) = page {
                         return Ok((font::SIDE, font::SIDE, font::pixels(page)));
                     }
@@ -365,20 +407,87 @@ impl BatchPacker {
                     .map_err(|error| format!("Unable to read a block texture: {error}"))?
                     .into_rgba8();
                     Ok((image.width(), image.height(), image.into_raw()))
-                })?;
+                },
+            )?;
             append_layer(
                 &mut batch,
                 TaggedLayer::untagged(material.opaque),
                 texture_index,
                 u32::from(page.is_some()),
+                false,
             )?;
             for tagged in material.transparent {
-                append_layer(&mut batch, tagged, texture_index, 2)?;
+                append_layer(&mut batch, tagged, texture_index, 2, false)?;
             }
+        }
+        for cap in mesh.caps {
+            let mut tagged = TaggedLayer::untagged(cap.layer);
+            let texture_index = match cap.texture {
+                None => 0,
+                Some(TextureKey::Block(path)) => {
+                    let texture = pack
+                        .and_then(|pack| pack.get_texture(&path))
+                        .ok_or(INVALID)?;
+                    self.texture(&mut batch, TextureKey::Block(path), true, || {
+                        let frame = texture.first_frame();
+                        Ok((frame.width, frame.height, frame.pixels))
+                    })?
+                }
+                Some(TextureKey::Still(liquid)) => {
+                    tagged.liquid = Some(liquid);
+                    let path = match liquid {
+                        Liquid::Water => "block/water_still",
+                        Liquid::Lava => "block/lava_still",
+                    };
+                    if let Some(texture) = pack.and_then(|pack| pack.get_texture(path)) {
+                        self.texture(&mut batch, TextureKey::Still(liquid), true, || {
+                            Ok(still_frame(texture))
+                        })?
+                    } else {
+                        let Some(region) = crate::meshing::atlas::missing_region(&mesh.atlas)
+                        else {
+                            continue;
+                        };
+                        for uv in &mut tagged.layer.uvs {
+                            *uv = region.transform_uv(uv[0].min(1.0), uv[1].min(1.0));
+                        }
+                        0
+                    }
+                }
+            };
+            append_layer(&mut batch, tagged, texture_index, cap.alpha_mode, true)?;
         }
         batch.info.texture_count = count(self.textures.len() + 1)?;
         Ok(batch)
     }
+}
+
+fn still_frame(texture: &TextureData) -> (u32, u32, Vec<u8>) {
+    let side = texture.width.min(texture.height);
+    let row = texture.width as usize * 4;
+    let width = side as usize * 4;
+    let frame_bytes = width * side as usize;
+    let first = texture
+        .animation
+        .as_ref()
+        .and_then(|meta| meta.frames.as_ref())
+        .and_then(|frames| frames.first())
+        .map_or(0, |frame| frame.index as usize);
+    let pixels = if row == width {
+        texture
+            .pixels
+            .chunks_exact(frame_bytes)
+            .nth(first)
+            .unwrap_or(&texture.pixels[..frame_bytes])
+            .to_vec()
+    } else {
+        let mut pixels = Vec::with_capacity(frame_bytes);
+        for row in texture.pixels.chunks_exact(row) {
+            pixels.extend_from_slice(&row[..width]);
+        }
+        pixels
+    };
+    (side, side, pixels)
 }
 
 struct PackStats {
@@ -475,6 +584,7 @@ fn append_layer(
     tagged: TaggedLayer,
     texture_index: u32,
     alpha_mode: u32,
+    cap: bool,
 ) -> Result<(), String> {
     let TaggedLayer {
         layer,
@@ -484,6 +594,25 @@ fn append_layer(
     } = tagged;
     if layer.indices.is_empty() {
         return Ok(());
+    }
+    if cap {
+        let part = batch.parts.len();
+        for (quad, corners) in layer.positions.as_chunks::<4>().0.iter().enumerate() {
+            let layer = (corners[0][1] - 0.5).round() as i32;
+            if let Some(last) = batch.caps.last_mut()
+                && last.part == part
+                && last.layer == layer
+            {
+                last.index_count += 6;
+            } else {
+                batch.caps.push(CapRange {
+                    part,
+                    layer,
+                    first_index: count(quad * 6)?,
+                    index_count: 6,
+                });
+            }
+        }
     }
     let vertex_offset = batch.geometry.len();
     let mut min = layer.positions.first().copied().unwrap_or_default();
@@ -561,6 +690,7 @@ fn append_layer(
         cut_side,
         cut_group,
         liquid,
+        cap,
         min,
         max,
     });

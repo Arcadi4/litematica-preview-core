@@ -15,7 +15,7 @@ caller. Consumers upload the buffers without repacking vertices or indices.
 
 ```toml
 [dependencies]
-litematica-preview-core = "0.2.0"
+litematica-preview-core = "0.4.0"
 ```
 
 `load_chunks` is the main entry point: it decodes input, meshes it against a
@@ -70,10 +70,11 @@ let mut session = RegionSession::open(
     RegionSessionOptions {
         preview: PreviewOptions { chunk_size: Some(32), ..PreviewOptions::default() },
         limits: DecodeLimits::default(),
+        caps: false,
     },
     &|| Ok(()),
 )?;
-session.request(&[(0, 0, 0), (1, 0, 0)]);
+session.set_requests(&[(0, 0, 0), (1, 0, 0)]);
 while let RegionStep::Batch(batch) = session.step(&|| Ok(()))? {
     // Upload batch; session.release(chunks) frees its geometry.
 }
@@ -93,6 +94,13 @@ mid-session; preview a world while it is closed in Minecraft. Decoded source col
 re-decodes instead of pinning memory. `take_atlas` hands the atlas pixels to
 the host once; `resident_bytes` counts decoded columns, resident geometry,
 session-level greedy textures and the uploaded atlas.
+
+Use `RegionSession::open_columns` with `caps: true` to cut a world at a
+source block layer. Draw ordinary parts up to the ceiling and only the
+`batch.caps` ranges for that layer. Ranges use part-local index offsets and
+are sorted by part, then layer. A batch can contain only caps. Bounds and
+resident bytes include caps, but vertex, index, triangle and part counts do
+not. `RegionSession::open` ignores `caps`.
 
 ### Upload format
 
@@ -115,6 +123,10 @@ the stream; PNGs are decoded only on first use, and the producer retains
 neither encoded nor decoded image bytes after delivery. Batch geometry counts
 and bounds include greedy parts and entities. `info.texture_count` reports
 the distinct textures known to the stream so far.
+
+Water and lava use separate parts in both schematics and regions. Check
+`part.liquid` to skip either liquid without hiding a waterlogged host block.
+Draw blended parts in order so panes blend over water.
 
 ## Resource packs
 
@@ -149,7 +161,7 @@ receives:
 
 ```bash
 cargo package --locked --allow-dirty
-cargo test --manifest-path target/package/litematica-preview-core-0.2.0/Cargo.toml --lib --locked
+cargo test --manifest-path target/package/litematica-preview-core-0.4.0/Cargo.toml --lib --locked
 ```
 
 ## License
