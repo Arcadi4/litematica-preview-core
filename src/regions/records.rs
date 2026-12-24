@@ -522,8 +522,7 @@ pub(crate) mod fixtures {
         path
     }
 
-    /// One section at y=0 with a two-state palette. `blocks` are chunk-local
-    /// positions and names.
+    /// One section at y=0. `blocks` are chunk-local positions and names.
     pub(crate) fn chunk_nbt(cx: i32, cz: i32, blocks: &[([i32; 3], &str)]) -> Vec<u8> {
         chunk_with_entities(cx, cz, blocks, Vec::new())
     }
@@ -534,19 +533,24 @@ pub(crate) mod fixtures {
         blocks: &[([i32; 3], &str)],
         entities: Vec<NbtTag>,
     ) -> Vec<u8> {
-        let state = blocks.first().map_or("minecraft:stone", |entry| entry.1);
-        let mut palette = NbtCompound::new();
-        let states = vec![
-            NbtTag::Compound(palette_state("minecraft:air")),
-            NbtTag::Compound(palette_state(state)),
-        ];
-        palette.insert("palette", NbtTag::List(NbtList::from(states)));
+        let mut names = vec!["minecraft:air"];
         let mut cells = vec![0u16; 4096];
-        for &(position, _) in blocks {
+        for &(position, name) in blocks {
+            let state = names.iter().position(|&known| known == name);
+            let state = state.unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            });
             let index = (position[1] * 256 + position[2] * 16 + position[0]) as usize;
-            cells[index] = 1;
+            cells[index] = state as u16;
         }
-        let packed = pack_block_states(&cells, 2);
+        let mut palette = NbtCompound::new();
+        let states: Vec<_> = names
+            .iter()
+            .map(|name| NbtTag::Compound(palette_state(name)))
+            .collect();
+        palette.insert("palette", NbtTag::List(NbtList::from(states)));
+        let packed = pack_block_states(&cells, names.len());
         palette.insert("data", NbtTag::LongArray(packed));
         let mut section = NbtCompound::new();
         section.insert("Y", 0i8);
