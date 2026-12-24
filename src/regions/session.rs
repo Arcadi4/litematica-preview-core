@@ -1,6 +1,8 @@
 //! Incremental region sessions over a set of Anvil region files.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 
 use nucleation::formats::anvil::ChunkData;
 use nucleation::formats::limits::DecodeLimits;
@@ -8,12 +10,12 @@ use nucleation::meshing::{MeshConfig, ResourcePackSource};
 use schematic_mesher::{BlockPosition, BoundingBox, InputBlock};
 
 use crate::batch::BatchPacker;
-use crate::meshing::EntityInstance;
-use crate::{DecodeFailure, MeshBatch, PreviewInfo, PreviewOptions, Texture};
+use crate::meshing::{EntityInstance, builder, light};
+use crate::{DecodeFailure, MeshBatch, PreviewInfo, PreviewOptions, ShaderRules, Texture};
 
 use super::atlas::PackAtlas;
 use super::chunk::{self, DecodedChunk, SessionPalette};
-use super::mesh::{self, MeshChunkView};
+use super::mesh::{self, MeshChunkView, SessionShading};
 use super::records::{RegionFiles, RegionSource};
 
 type ChunkCoord = (i32, i32, i32);
@@ -23,12 +25,35 @@ type SourceChunk = (i32, i32);
 const COLUMN_CACHE: usize = 64;
 
 /// Session construction options. `preview.chunk_size` selects the mesh grid.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RegionSessionOptions {
     pub preview: PreviewOptions,
     pub limits: DecodeLimits,
     /// Include hidden top faces for ceiling cuts in [`RegionSession::open_columns`].
+    /// Ignored when `rules` are set.
     pub caps: bool,
+    /// Mesh for a shader pack. Every batch then has
+    /// [`SHADER_VERTEX_STRIDE`](crate::SHADER_VERTEX_STRIDE) vertices and
+    /// samples only the atlas and font pages.
+    pub rules: Option<Arc<dyn ShaderRules>>,
+}
+
+impl fmt::Debug for RegionSessionOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            preview,
+            limits,
+            caps,
+            rules,
+        } = self;
+        formatter
+            .debug_struct("RegionSessionOptions")
+            .field("preview", preview)
+            .field("limits", limits)
+            .field("caps", caps)
+            .field("rules", &rules.is_some())
+            .finish()
+    }
 }
 
 /// One step of a region session.
@@ -82,8 +107,10 @@ pub struct RegionSession<'a> {
     atlas_texture: Option<Texture>,
     packer: BatchPacker,
     atlas_only: Vec<bool>,
-    wet: Vec<crate::meshing::builder::Wet>,
+    wet: Vec<builder::Wet>,
     plain: Vec<bool>,
+    /// Present when the session has shader rules.
+    shading: Option<SessionShading>,
     block_count: i64,
     block_entity_count: i64,
     triangle_count: u64,
@@ -124,15 +151,17 @@ impl<'a> RegionSession<'a> {
             .as_ref()
             .map_or(0, |texture| texture.pixels.len());
         let packer = BatchPacker::new(None, 0, 0, f32::INFINITY);
+        let mut config = crate::mesh_config();
+        config.greedy_meshing &= options.rules.is_none();
         Ok(Self {
             pack,
             records,
             palette: SessionPalette::new(),
             atlas,
-            config: crate::mesh_config(),
+            config,
             chunk_size,
             independent_columns: false,
-            caps: options.caps,
+            caps: options.caps && options.rules.is_none(),
             thread_count: usize::from(options.preview.thread_count.unwrap_or(1)),
             loaded: HashMap::new(),
             column_lru: VecDeque::new(),
@@ -151,6 +180,7 @@ impl<'a> RegionSession<'a> {
             atlas_only: Vec::new(),
             wet: Vec::new(),
             plain: Vec::new(),
+            shading: options.rules.map(SessionShading::new),
             block_count: 0,
             block_entity_count: 0,
             triangle_count: 0,
@@ -245,25 +275,26 @@ impl<'a> RegionSession<'a> {
             context,
             entities,
             block_entities,
-        } = gather(
-            required
-                .iter()
-                .filter_map(|source| match self.loaded.get(source) {
-                    Some(Some(decoded)) => Some((*source, decoded)),
-                    _ => None,
-                }),
-            mesh_min,
-            mesh_max,
-        )?;
+        } = gather(decoded_columns(&self.loaded, &required), mesh_min, mesh_max)?;
+        let drawn = !(blocks.is_empty() && entities.is_empty());
+        let light = if drawn {
+            self.ensure_palette_vectors()?;
+            // Trimming may drop the columns this reads.
+            self.shading.as_ref().map(|shading| {
+                let columns = decoded_columns(&self.loaded, &required);
+                shading.light(columns, &blocks, &entities)
+            })
+        } else {
+            None
+        };
         for &source in &required {
             self.touch_column(source);
         }
         self.trim_columns();
-        if blocks.is_empty() && entities.is_empty() {
+        if !drawn {
             self.store_empty(coord, 0, block_entities, None);
             return Ok(RegionStep::Empty(coord));
         }
-        self.ensure_palette_vectors();
         let context_blocks: Vec<(BlockPosition, &InputBlock)> = context
             .iter()
             .map(|&(position, index)| {
@@ -279,6 +310,11 @@ impl<'a> RegionSession<'a> {
             mesh_min.map(|value| value as f32),
             mesh_max.map(|value| value as f32),
         );
+        let shading = self
+            .shading
+            .as_ref()
+            .zip(light.as_ref())
+            .map(|(shading, light)| shading.with_light(light));
         let view = MeshChunkView {
             palette: &self.palette.blocks,
             atlas_only: &self.atlas_only,
@@ -291,6 +327,7 @@ impl<'a> RegionSession<'a> {
             coord,
             column_cuts: self.independent_columns,
             caps: self.caps,
+            shading: shading.as_ref(),
         };
         let mesh_result = mesh::mesh_chunk(self.pack, &self.atlas, &self.config, view);
 
@@ -531,31 +568,38 @@ impl<'a> RegionSession<'a> {
         Ok(())
     }
 
-    fn ensure_palette_vectors(&mut self) {
-        let known = self.atlas_only.len();
-        if self.palette.blocks.len() <= known {
-            return;
+    /// Classify the palette states added since the last call.
+    fn ensure_palette_vectors(&mut self) -> Result<(), String> {
+        let known = self.wet.len();
+        let added = &self.palette.blocks[known..];
+        if added.is_empty() {
+            return Ok(());
         }
-        let added = self.palette.blocks.len() - known;
-        match mesh::atlas_only_and_wet(self.pack, &self.palette.blocks[known..]) {
-            Ok((atlas_only, wet)) => {
-                self.atlas_only.extend(atlas_only);
-                self.wet.extend(wet);
-            }
-            Err(error) => {
-                self.warnings.push(format!(
-                    "New region block states could not be classified: {error}"
-                ));
-                self.atlas_only.extend(std::iter::repeat_n(true, added));
-                self.wet
-                    .extend((0..added).map(|_| crate::meshing::builder::Wet::Dry));
+        if let Some(shading) = &mut self.shading {
+            let wet: Vec<_> = added.iter().map(builder::wet).collect();
+            let warnings = shading.extend(self.pack, &self.atlas, &self.config, added, &wet)?;
+            self.warnings.extend(warnings);
+            self.wet.extend(wet);
+            // Only greedy meshing reads these.
+            self.atlas_only.resize(known + added.len(), false);
+        } else {
+            match mesh::atlas_only_and_wet(self.pack, added) {
+                Ok((atlas_only, wet)) => {
+                    self.atlas_only.extend(atlas_only);
+                    self.wet.extend(wet);
+                }
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "New region block states could not be classified: {error}"
+                    ));
+                    self.atlas_only
+                        .extend(std::iter::repeat_n(true, added.len()));
+                    self.wet.extend(added.iter().map(|_| builder::Wet::Dry));
+                }
             }
         }
-        let plain: Vec<bool> = self.palette.blocks[known..]
-            .iter()
-            .map(mesh::is_plain)
-            .collect();
-        self.plain.extend(plain);
+        self.plain.extend(added.iter().map(mesh::is_plain));
+        Ok(())
     }
 
     fn touch_column(&mut self, chunk: SourceChunk) {
@@ -640,6 +684,16 @@ struct Gathered {
     block_entities: i64,
 }
 
+/// The columns of `wanted` that hold any data.
+fn decoded_columns<'a>(
+    loaded: &'a HashMap<SourceChunk, Option<DecodedChunk>>,
+    wanted: &'a [SourceChunk],
+) -> impl Iterator<Item = (SourceChunk, &'a DecodedChunk)> + Clone {
+    wanted
+        .iter()
+        .filter_map(move |source| Some((*source, loaded.get(source)?.as_ref()?)))
+}
+
 /// Collect only the sections intersecting the mesh bounds plus one halo block.
 fn gather<'a>(
     columns: impl Iterator<Item = (SourceChunk, &'a DecodedChunk)>,
@@ -662,37 +716,14 @@ fn gather<'a>(
                     .count() as i64,
             )
             .ok_or("Block entity count exceeds i64.")?;
-        let origin_x = i64::from(source.0) * 16;
-        let origin_z = i64::from(source.1) * 16;
-        let overlap = |axis: usize, origin: i64| {
-            (context_min[axis] - origin).clamp(0, 16)..(context_max[axis] - origin).clamp(0, 16)
-        };
-        let xs = overlap(0, origin_x);
-        let zs = overlap(2, origin_z);
-        for (&section_y, cells) in &decoded.sections {
-            let base_y = i64::from(section_y) * 16;
-            for y in overlap(1, base_y) {
-                for z in zs.clone() {
-                    let row = (y * 16 + z) * 16;
-                    for x in xs.clone() {
-                        let index = cells[(row + x) as usize];
-                        if index == chunk::AIR_INDEX {
-                            continue;
-                        }
-                        let position = BlockPosition::new(
-                            (origin_x + x) as i32,
-                            (base_y + y) as i32,
-                            (origin_z + z) as i32,
-                        );
-                        let index = u32::from(index);
-                        if inside(position, mesh_min, mesh_max) {
-                            blocks.push((position, index));
-                        }
-                        context.push((position, index));
-                    }
+        decoded
+            .cells_in(source, context_min, context_max)
+            .for_each(|(position, index)| {
+                if inside(position, mesh_min, mesh_max) {
+                    blocks.push((position, index));
                 }
-            }
-        }
+                context.push((position, index));
+            });
         for entity in &decoded.entities {
             if inside(entity.cell, mesh_min, mesh_max) {
                 entities.push(*entity);
@@ -766,6 +797,11 @@ fn record_notice(records: &mut RegionFiles, chunk: SourceChunk) -> Option<String
     }
 }
 
+// Shader light reads this far around a mesh chunk.
+const _: () = assert!(light::REACH <= 16);
+
+/// The source columns under a mesh chunk and its one-block halo. Mesh chunks
+/// span whole source columns, so these include every column within 16 blocks.
 fn required_columns(min: [i64; 3], max: [i64; 3]) -> Vec<SourceChunk> {
     let (min, max) = (expand_min(min), expand_max(max));
     let first_x = (min[0].div_euclid(16)) as i32;
@@ -804,14 +840,16 @@ fn max_each(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
-    use nucleation::BlockState;
+    use nucleation::{BlockState, UniversalSchematic};
     use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
     use super::*;
     use crate::regions::chunk::SECTION_CELLS;
     use crate::regions::records::fixtures::*;
+    use crate::{BlockRule, CutGroup, CutSide, DecodedSchematic, MeshStream};
 
     fn pack() -> Option<ResourcePackSource> {
         let pack = ResourcePackSource::builtin_procedural();
@@ -863,6 +901,7 @@ mod tests {
             },
             limits: DecodeLimits::default(),
             caps: false,
+            rules: None,
         }
     }
 
@@ -1929,6 +1968,12 @@ mod tests {
 
     #[test]
     fn a_unicode_font_page_is_published_once_and_reused_after_release() {
+        for rules in [None, Some(Arc::new(Rules) as Arc<dyn ShaderRules>)] {
+            check_font_page_reuse(rules);
+        }
+    }
+
+    fn check_font_page_reuse(rules: Option<Arc<dyn ShaderRules>>) {
         let pack = crate::meshing::tests::test_pack();
         let directory = temp_dir("session-font-page");
         // Both boards draw different characters from U+0400..U+04FF.
@@ -1944,7 +1989,10 @@ mod tests {
             std::slice::from_ref(&path),
             &pack,
             sign_atlas(&pack),
-            options(16),
+            RegionSessionOptions {
+                rules,
+                ..options(16)
+            },
             &|| Ok(()),
         )
         .unwrap();
@@ -2008,5 +2056,297 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    const STONE: i32 = 1;
+    const WATER: i32 = 2;
+    const GLASS: i32 = 3;
+    const ICE: i32 = 4;
+
+    struct Rules;
+
+    impl ShaderRules for Rules {
+        fn block(&self, name: &str, _: &[(&str, &str)]) -> BlockRule {
+            let id = match name {
+                "minecraft:stone" => STONE,
+                "minecraft:water" => WATER,
+                "minecraft:glass" => GLASS,
+                "minecraft:packed_ice" => ICE,
+                _ => -1,
+            };
+            BlockRule { id, layer: None }
+        }
+
+        fn entity(&self, _: &str) -> i32 {
+            -1
+        }
+    }
+
+    /// A session with rules over absolute `blocks` of region (0, 0), y in 0..16.
+    fn shader_session<'a>(
+        pack: &'a ResourcePackSource,
+        columns: bool,
+        blocks: &[([i32; 3], &str)],
+    ) -> RegionSession<'a> {
+        let mut chunks: BTreeMap<SourceChunk, Vec<([i32; 3], &str)>> = BTreeMap::new();
+        for &([x, y, z], name) in blocks {
+            let local = [x.rem_euclid(16), y, z.rem_euclid(16)];
+            let chunk = (x.div_euclid(16), z.div_euclid(16));
+            chunks.entry(chunk).or_default().push((local, name));
+        }
+        let records: Vec<_> = chunks
+            .iter()
+            .map(|(&(x, z), blocks)| ((x, z), zlib_record(&chunk_nbt(x, z, blocks))))
+            .collect();
+        let source = RegionSource::Memory {
+            region: (0, 0),
+            bytes: region_bytes(&records).into(),
+        };
+        let options = RegionSessionOptions {
+            caps: true,
+            rules: Some(Arc::new(Rules)),
+            ..options(16)
+        };
+        let open = if columns {
+            RegionSession::open_columns
+        } else {
+            RegionSession::open
+        };
+        open([source], pack, atlas(pack), options, &|| Ok(())).unwrap()
+    }
+
+    fn request<const N: usize>(
+        session: &mut RegionSession<'_>,
+        chunks: [ChunkCoord; N],
+    ) -> [MeshBatch; N] {
+        session.set_requests(&chunks);
+        chunks.map(|_| column_batch(session))
+    }
+
+    /// Everything in a shader vertex that does not depend on the atlas.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct ShaderVertex {
+        /// In 64ths of a block, like `to_centre`.
+        position: [i32; 3],
+        normal: [i8; 3],
+        to_centre: [i8; 3],
+        id: i32,
+        block_light: u8,
+        sky_light: u8,
+        occlusion: u8,
+    }
+
+    const UP: [i8; 3] = [0, 127, 0];
+    /// The plane between columns 0 and 1, in 64ths of a block.
+    const BORDER: i32 = 31 * 32;
+
+    fn shader_vertices(batch: &MeshBatch) -> Vec<ShaderVertex> {
+        assert_eq!(batch.vertex_stride, 44);
+        let vertices = batch.parts.iter().flat_map(|part| {
+            let end = part.vertex_offset + part.vertex_count as usize * 44;
+            batch.geometry[part.vertex_offset..end].as_chunks::<44>().0
+        });
+        vertices
+            .map(|bytes| ShaderVertex {
+                position: std::array::from_fn(|axis| {
+                    let value = u16::from_le_bytes([bytes[axis * 2], bytes[axis * 2 + 1]]);
+                    let offset = f32::from(value) / 65535.0 * batch.extent[axis];
+                    ((batch.origin[axis] + offset) * 64.0).round() as i32
+                }),
+                normal: std::array::from_fn(|axis| bytes[16 + axis] as i8),
+                to_centre: std::array::from_fn(|axis| bytes[36 + axis] as i8),
+                id: i32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+                block_light: bytes[24],
+                sky_light: bytes[25],
+                occlusion: bytes[26],
+            })
+            .collect()
+    }
+
+    /// A floor across the border of columns 0 and 1, with a torch beside it.
+    fn torch_floor() -> Vec<([i32; 3], &'static str)> {
+        let mut blocks: Vec<_> = (0..16)
+            .flat_map(|z| (8..24).map(move |x| ([x, 0, z], "minecraft:stone")))
+            .collect();
+        blocks.push(([14, 1, 8], "minecraft:torch"));
+        blocks
+    }
+
+    #[test]
+    fn shader_rules_replace_greedy_parts_and_caps_but_keep_cut_tags() {
+        let pack = crate::meshing::tests::test_pack();
+        let blocks = [
+            ([4, 0, 4], "minecraft:stone"),
+            ([4, 1, 4], "minecraft:stone"),
+            ([8, 0, 4], "minecraft:water"),
+            ([15, 0, 4], "minecraft:glass"),
+            ([68, 0, 4], "minecraft:packed_ice"),
+        ];
+        let mut session = shader_session(&pack, true, &blocks);
+        let [near] = request(&mut session, [(0, 0, 0)]);
+        // Its column decodes only now and brings a new palette state.
+        let [far] = request(&mut session, [(4, 0, 0)]);
+        for (batch, expected) in [
+            (&near, BTreeSet::from([STONE, WATER, GLASS])),
+            (&far, BTreeSet::from([ICE])),
+        ] {
+            assert!(batch.caps.is_empty() && batch.textures.is_empty());
+            assert!(
+                batch
+                    .parts
+                    .iter()
+                    .all(|part| !part.cap && part.texture_index == 0)
+            );
+            let ids: BTreeSet<_> = shader_vertices(batch).iter().map(|v| v.id).collect();
+            assert_eq!(ids, expected);
+        }
+        assert!(near.parts.iter().any(|part| {
+            part.cut_side == CutSide::PosX
+                && part.cut_group == CutGroup::Glass
+                && part.alpha_mode == 2
+        }));
+    }
+
+    #[test]
+    fn torch_light_crosses_a_column_border_in_either_request_order() {
+        let pack = crate::meshing::tests::test_pack();
+        let blocks = torch_floor();
+        let (west, east) = ((0, 0, 0), (1, 0, 0));
+        let mut session = shader_session(&pack, true, &blocks);
+        let [west_first, east_last] = request(&mut session, [west, east]);
+        let mut session = shader_session(&pack, true, &blocks);
+        let [east_first, west_last] = request(&mut session, [east, west]);
+        assert!(west_first.geometry == west_last.geometry);
+        assert!(east_first.geometry == east_last.geometry);
+
+        let floor = |batch: &MeshBatch, x: i32| -> BTreeSet<(i32, u8)> {
+            shader_vertices(batch)
+                .into_iter()
+                .filter(|v| v.id == STONE && v.normal == UP && v.position[0] == x)
+                .map(|v| (v.position[2], v.block_light))
+                .collect()
+        };
+        let border = floor(&west_first, BORDER);
+        assert_eq!(border.len(), 17, "one level per block corner");
+        assert_eq!(border, floor(&east_first, BORDER));
+        // The cells around (15.5, 8.5) hold 13, 12, 12 and 11; those one block
+        // further east 12, 11, 11 and 10.
+        let z = 17 * 32;
+        assert!(border.contains(&(z, 12 * 17)));
+        assert!(floor(&east_first, BORDER + 64).contains(&(z, 11 * 17)));
+    }
+
+    #[test]
+    fn a_room_across_a_column_border_is_dark_inside() {
+        let pack = crate::meshing::tests::test_pack();
+        let mut blocks = Vec::new();
+        for x in 10..=21 {
+            for y in 0..=5 {
+                for z in 2..=13 {
+                    let inside =
+                        (11..=20).contains(&x) && (1..=4).contains(&y) && (3..=12).contains(&z);
+                    if !inside {
+                        blocks.push(([x, y, z], "minecraft:stone"));
+                    }
+                }
+            }
+        }
+        let mut session = shader_session(&pack, true, &blocks);
+        for batch in request(&mut session, [(0, 0, 0), (1, 0, 0)]) {
+            let vertices = shader_vertices(&batch);
+            let sky = |y: i32| -> BTreeSet<u8> {
+                vertices
+                    .iter()
+                    .filter(|v| v.normal == UP && v.position[1] == y)
+                    .map(|v| v.sky_light)
+                    .collect()
+            };
+            assert_eq!(sky(32), BTreeSet::from([0]), "floor");
+            assert_eq!(sky(5 * 64 + 32), BTreeSet::from([255]), "roof");
+        }
+    }
+
+    #[test]
+    fn a_shaded_column_returns_byte_identical_after_its_sources_were_evicted() {
+        let pack = crate::meshing::tests::test_pack();
+        let mut session = shader_session(&pack, true, &torch_floor());
+        let column = (0, 0, 0);
+        let idle = session.resident_bytes();
+        let [first] = request(&mut session, [column]);
+        let bytes = entry_bytes(first.geometry.len(), first.parts.len());
+        assert_eq!(session.geometry_bytes(column), bytes);
+        let resident = session.resident_bytes();
+        session.release(&[column]);
+        assert_eq!(resident - session.resident_bytes(), bytes);
+        // Each distant chunk looks up nine absent columns.
+        for x in 1..=8 {
+            session.set_requests(&[(x * 3, 0, 8)]);
+            let step = session.step(&|| Ok(())).unwrap();
+            assert!(matches!(step, RegionStep::Empty(_)));
+        }
+        assert!(!session.loaded.contains_key(&(0, 0)));
+        assert_eq!(session.resident_bytes(), idle);
+        let [second] = request(&mut session, [column]);
+        assert!(first.geometry == second.geometry);
+        assert_eq!(session.resident_bytes(), resident);
+    }
+
+    #[test]
+    fn a_session_and_a_stream_shade_the_same_blocks_alike() {
+        let pack = crate::meshing::tests::test_pack();
+        let mut blocks: Vec<_> = (4..12)
+            .flat_map(|z| (8..24).map(move |x| ([x, 0, z], "minecraft:stone")))
+            .collect();
+        blocks.extend([
+            ([14, 1, 5], "minecraft:torch"),
+            ([15, 1, 8], "minecraft:stone"),
+            ([16, 2, 8], "minecraft:stone"),
+            ([17, 1, 8], "minecraft:glass"),
+            ([10, 1, 6], "minecraft:water"),
+            ([20, 1, 6], "minecraft:oak_leaves[waterlogged=true]"),
+        ]);
+        let mut schematic = UniversalSchematic::new("shading".into());
+        for &([x, y, z], name) in &blocks {
+            let state = BlockState::from_block_string(name).unwrap();
+            schematic.set_block(x, y, z, &state);
+        }
+        let source = crate::meshing::CompactBlocks::from_schematic(
+            schematic,
+            Some(16),
+            None,
+            false,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let source = DecodedSchematic {
+            source,
+            warnings: Vec::new(),
+        };
+        let config = crate::mesh_config();
+        let mut stream =
+            MeshStream::with_rules(&source, &pack, &config, &Rules, 2, &|| Ok(())).unwrap();
+        let mut pulled = Vec::new();
+        while let Some(batch) = stream.next(&|| Ok(())).unwrap() {
+            pulled.extend(shader_vertices(&batch));
+        }
+        pulled.sort_unstable();
+        assert!(pulled.iter().any(|v| v.occlusion < 255));
+        assert!(pulled.iter().any(|v| (1..255).contains(&v.block_light)));
+        assert!(pulled.iter().any(|v| v.sky_light < 255));
+
+        for columns in [false, true] {
+            // Faces on a column cut never see the blocks beyond it.
+            let comparable =
+                |v: &ShaderVertex| !(columns && v.normal[0] != 0 && v.position[0] == BORDER);
+            let mut session = shader_session(&pack, columns, &blocks);
+            let mut vertices: Vec<_> = request(&mut session, [(0, 0, 0), (1, 0, 0)])
+                .iter()
+                .flat_map(shader_vertices)
+                .filter(comparable)
+                .collect();
+            vertices.sort_unstable();
+            let expected: Vec<_> = pulled.iter().copied().filter(comparable).collect();
+            assert_eq!(vertices, expected, "columns: {columns}");
+        }
     }
 }

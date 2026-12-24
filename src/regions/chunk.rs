@@ -59,6 +59,46 @@ pub(crate) struct DecodedChunk {
     pub bytes: usize,
 }
 
+impl DecodedChunk {
+    /// The occupied cells with `min <= position < max` and their palette
+    /// indices, in runs along x. `chunk` is this column's own coordinate.
+    pub(crate) fn cells_in(
+        &self,
+        chunk: (i32, i32),
+        min: [i64; 3],
+        max: [i64; 3],
+    ) -> impl Iterator<Item = (BlockPosition, u32)> {
+        let overlap = move |axis: usize, origin: i64| {
+            let offset = |bound: i64| (bound - origin).clamp(0, 16) as usize;
+            offset(min[axis])..offset(max[axis])
+        };
+        let origin_x = i64::from(chunk.0) * 16;
+        let origin_z = i64::from(chunk.1) * 16;
+        let (xs, zs) = (overlap(0, origin_x), overlap(2, origin_z));
+        self.sections.iter().flat_map(move |(&section_y, cells)| {
+            let (xs, zs) = (xs.clone(), zs.clone());
+            let origin_y = i64::from(section_y) * 16;
+            overlap(1, origin_y).flat_map(move |y| {
+                let xs = xs.clone();
+                zs.clone().flat_map(move |z| {
+                    let row = (y * 16 + z) * 16;
+                    xs.clone().filter_map(move |x| {
+                        let index = cells[row + x];
+                        (index != AIR_INDEX).then(|| {
+                            let position = BlockPosition::new(
+                                (origin_x + x as i64) as i32,
+                                (origin_y + y as i64) as i32,
+                                (origin_z + z as i64) as i32,
+                            );
+                            (position, u32::from(index))
+                        })
+                    })
+                })
+            })
+        })
+    }
+}
+
 pub(crate) struct HeadOverride {
     pub state: BlockState,
     pub profile: PlayerProfile,
