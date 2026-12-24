@@ -1247,6 +1247,13 @@ pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     for (key, value) in &state.properties {
         input.properties.insert(key.to_string(), value.to_string());
     }
+    // These always hold a water source, yet their states have no waterlogged property.
+    if matches!(
+        input.block_id(),
+        "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column"
+    ) {
+        input.properties.insert("waterlogged".into(), "true".into());
+    }
     // Java sign rotation 4 faces west. schematic-mesher 0.2.2 turns it east.
     // Convert the board and its lettering together, never wall facings.
     if sign_text::is_sign(&state.name) {

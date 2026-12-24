@@ -1039,6 +1039,38 @@ mod tests {
     }
 
     #[test]
+    fn underwater_plants_hold_the_water_around_them() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        let water = |plant: &str| {
+            let blocks = ["minecraft:water", plant, "minecraft:water"];
+            let blocks: Vec<_> = (0..).map(|y| [4, y, 4]).zip(blocks).collect();
+            let mut session = column(&pack, &blocks, true);
+            let batch = column_batch(&mut session);
+            let part = |cap| {
+                let parts = batch.parts.iter().filter(move |part| part.cap == cap);
+                parts
+                    .filter(|part| part.liquid == Some(Liquid::Water))
+                    .map(|part| part.index_count)
+                    .sum::<u32>()
+            };
+            (part(false), part(true))
+        };
+        let open = water("minecraft:water");
+        assert_eq!(open.1, 12);
+        for plant in [
+            "kelp",
+            "kelp_plant",
+            "seagrass",
+            "tall_seagrass",
+            "bubble_column",
+        ] {
+            assert_eq!(water(&format!("minecraft:{plant}")), open, "{plant}");
+        }
+    }
+
+    #[test]
     fn a_covered_upper_slab_with_no_other_faces_still_returns_a_batch() {
         use schematic_mesher::Direction;
 
