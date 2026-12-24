@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 pub(crate) mod atlas;
 pub(crate) mod builder;
 pub(crate) mod font;
+pub(crate) mod light;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
