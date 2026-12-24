@@ -1098,6 +1098,10 @@ impl<'a> ChunkMeshes<'a> {
         self.atlas.height
     }
 
+    pub(super) fn material_maps(&self) -> atlas::MaterialMaps {
+        atlas::material_maps(self.pack, &self.atlas)
+    }
+
     /// Move the shared atlas pixels to the host. Every generated mesh carries
     /// atlas metadata only, so the host uploads these pixels once.
     pub(super) fn take_atlas_pixels(&mut self) -> Vec<u8> {

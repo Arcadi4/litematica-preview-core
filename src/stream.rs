@@ -1,8 +1,9 @@
 //! Pull-based, ordered mesh windows borrowing the decoded source and resource pack.
-//! Results always use the compact 24-byte vertex layout. Use `load_chunks`
-//! when wide unchunked geometry needs the float-position fallback.
+//! Results use the compact 24-byte vertex layout, or the 44-byte shader layout
+//! throughout when the stream has shader rules. Use `load_chunks` when wide
+//! unchunked geometry needs the float-position fallback.
 use crate::{
-    DecodedSchematic, MeshBatch, Texture,
+    DecodedSchematic, MaterialMaps, MeshBatch, ShaderRules, Texture,
     batch::{BatchPacker, PreparedMesh},
     meshing::ChunkMeshes,
     parallel,
@@ -29,11 +30,36 @@ impl<'a> MeshStream<'a> {
         workers: usize,
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
+        Self::open(source, pack, config, None, workers, current)
+    }
+
+    /// A stream for shader packs. Every batch has
+    /// [`SHADER_VERTEX_STRIDE`](crate::SHADER_VERTEX_STRIDE) vertices and samples
+    /// only the atlas and font pages, even if `config` asks for greedy meshing.
+    pub fn with_rules(
+        source: &'a DecodedSchematic,
+        pack: &'a ResourcePackSource,
+        config: &MeshConfig,
+        rules: &dyn ShaderRules,
+        workers: usize,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::open(source, pack, config, Some(rules), workers, current)
+    }
+
+    fn open(
+        source: &'a DecodedSchematic,
+        pack: &'a ResourcePackSource,
+        config: &MeshConfig,
+        rules: Option<&dyn ShaderRules>,
+        workers: usize,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<Self, String> {
         if !(1..=8).contains(&workers) {
             return Err("The mesh worker window must be from 1 to 8.".into());
         }
         current()?;
-        let mut chunks = ChunkMeshes::from_source(&source.source, pack, config, None, current)?;
+        let mut chunks = ChunkMeshes::from_source(&source.source, pack, config, rules, current)?;
         let packer = BatchPacker::new(
             Some(Texture {
                 index: 0,
@@ -57,6 +83,11 @@ impl<'a> MeshStream<'a> {
 
     pub fn batch_count(&self) -> usize {
         self.chunks.batch_count()
+    }
+
+    /// The pack's normal and specular maps, laid out like the shared atlas. Each call rebuilds them.
+    pub fn material_maps(&self) -> MaterialMaps {
+        self.chunks.material_maps()
     }
 
     /// Transfer the atlas pixels once. Subsequent calls return empty pixels.
