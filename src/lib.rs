@@ -7,7 +7,7 @@
 extern crate self as litematica_preview_core;
 
 use nucleation::formats::limits::DecodeLimits;
-use nucleation::meshing::{MeshConfig, MeshLayer, MeshOutput, ResourcePackSource};
+use nucleation::meshing::{MeshConfig, ResourcePackSource};
 
 mod batch;
 mod decode;
@@ -17,7 +17,7 @@ mod regions;
 mod sign_text;
 mod stream;
 use batch::BatchPacker;
-pub use batch::{CutGroup, CutSide, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
+pub use batch::{CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
 pub use decode::{DecodeFailure, decode};
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
 pub use stream::MeshStream;
@@ -143,28 +143,6 @@ pub fn mesh_config() -> MeshConfig {
         .with_atlas_max_size(2_048)
 }
 
-/// Enumerate non-empty geometry layers with their material and alpha-class indices.
-/// Independent textures are repeating block materials or clamped font pages.
-pub(crate) fn parts(mesh: &MeshOutput) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
-    [
-        (&mesh.opaque, 0, 0),
-        (&mesh.cutout, 0, 1),
-        (&mesh.transparent, 0, 2),
-    ]
-    .into_iter()
-    .chain(mesh.greedy_materials.iter().enumerate().flat_map(|(i, m)| {
-        [
-            (
-                &m.opaque,
-                i as u32 + 1,
-                u32::from(meshing::font::page(&m.texture_path).is_some()),
-            ),
-            (&m.transparent, i as u32 + 1, 2),
-        ]
-    }))
-    .filter(|(layer, _, _)| !layer.indices.is_empty())
-}
-
 /// Generate and synchronously hand off each configured spatial chunk, or one
 /// complete geometry group when chunk separation is disabled. The caller owns
 /// each result and should release it before accepting the next one.
@@ -219,7 +197,7 @@ pub fn load_chunks(
         options.speed_first,
         |mesh| {
             completed += 1;
-            if parts(&mesh).next().is_none() {
+            if mesh.is_empty() {
                 if completed < total {
                     on_progress(completed, total)?;
                 }

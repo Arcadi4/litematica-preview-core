@@ -2,9 +2,12 @@
 //! Results always use the compact 24-byte vertex layout. Use `load_chunks`
 //! when wide unchunked geometry needs the float-position fallback.
 use crate::{
-    DecodedSchematic, MeshBatch, Texture, batch::BatchPacker, meshing::ChunkMeshes, parallel,
+    DecodedSchematic, MeshBatch, Texture,
+    batch::{BatchPacker, PreparedMesh},
+    meshing::ChunkMeshes,
+    parallel,
 };
-use nucleation::meshing::{MeshConfig, MeshOutput, ResourcePackSource};
+use nucleation::meshing::{MeshConfig, ResourcePackSource};
 use std::collections::VecDeque;
 
 /// A single producer owns the stream; only the caller's cancellation signal may
@@ -13,7 +16,7 @@ use std::collections::VecDeque;
 pub struct MeshStream<'a> {
     chunks: ChunkMeshes<'a>,
     next_batch: usize,
-    pending: VecDeque<MeshOutput>,
+    pending: VecDeque<PreparedMesh>,
     workers: usize,
     packer: BatchPacker,
 }

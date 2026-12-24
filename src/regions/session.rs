@@ -1034,6 +1034,7 @@ mod tests {
             batch.parts.iter().any(|part| {
                 part.cut_side == side
                     && part.cut_group == crate::CutGroup::Water
+                    && part.liquid == Some(crate::Liquid::Water)
                     && part.alpha_mode == 2
                     && part.vertex_count > 0
             })
@@ -1119,7 +1120,12 @@ mod tests {
         let exposed = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:stone")], "lava-stone");
         let joined = edge_batch(true, &edge, &[([0, 0, 2], "minecraft:lava")], "lava-lava");
         assert_eq!(joined.info.triangle_count, exposed.info.triangle_count);
-        assert!(joined.parts.iter().all(|part| part.alpha_mode == 0));
+        assert!(
+            joined
+                .parts
+                .iter()
+                .all(|part| { part.alpha_mode == 0 && part.liquid == Some(crate::Liquid::Lava) })
+        );
     }
 
     #[test]

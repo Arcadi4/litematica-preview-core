@@ -73,10 +73,9 @@ pub(crate) fn mesh_chunk(
     let mut prepared = if view.column_cuts {
         builder::mesh_columns(params)?
     } else {
-        PreparedMesh::from_output(builder::mesh(params)?)
+        builder::mesh(params)?
     };
-    prepared.output.chunk_coord = Some(coord);
-    prepared.output.bounds = bounds;
+    prepared.chunk_coord = Some(coord);
     Ok(prepared)
 }
 
@@ -86,6 +85,80 @@ mod tests {
 
     use super::*;
     use crate::PackAtlas;
+
+    #[test]
+    fn blended_and_opaque_liquids_stay_separate_from_their_hosts_and_cut_walls() {
+        use crate::{CutGroup, CutSide, Liquid, batch::BatchPacker};
+
+        let pack = crate::meshing::tests::test_pack();
+        let states = [
+            BlockState::new("minecraft:stone").with_property("waterlogged", "true"),
+            BlockState::new("minecraft:lava"),
+            BlockState::new("minecraft:glass"),
+            BlockState::new("minecraft:stone"),
+        ];
+        let atlas = PackAtlas::build_for_states(&pack, &states, 2_048).unwrap();
+        let palette = states.map(|state| meshing::block_state_to_input_block(&state));
+        let (atlas_only, wet) = atlas_only_and_wet(&pack, &palette).unwrap();
+        let mut blocks = Vec::new();
+        for y in -3..=0 {
+            for (index, x) in [0, 4, 8, 15].into_iter().enumerate() {
+                blocks.push((BlockPosition::new(x, y, 0), index as u32));
+            }
+        }
+        let mut context: Vec<_> = blocks
+            .iter()
+            .map(|&(p, state)| (p, &palette[state as usize]))
+            .collect();
+        context.push((BlockPosition::new(-1, -3, 0), &palette[0]));
+        context.push((BlockPosition::new(4, -3, -1), &palette[1]));
+        let prepared = mesh_chunk(
+            &pack,
+            &atlas,
+            &crate::mesh_config(),
+            MeshChunkView {
+                palette: &palette,
+                atlas_only: &atlas_only,
+                wet: &wet,
+                plain: &[false; 4],
+                blocks: &blocks,
+                context: &context,
+                entities: &[],
+                bounds: BoundingBox::new([0.0, -64.0, 0.0], [16.0, 320.0, 16.0]),
+                coord: (0, 0, 0),
+                column_cuts: true,
+            },
+        )
+        .unwrap();
+        let batch = BatchPacker::new(None, 16, 0, f32::INFINITY)
+            .pack_prepared(prepared)
+            .unwrap();
+        let mut dry_blend = false;
+        for part in &batch.parts {
+            match part.liquid {
+                Some(Liquid::Water) => {
+                    assert_eq!(part.alpha_mode, 2);
+                    assert!(part.min[0] >= -0.5 && part.max[0] <= 0.5);
+                    assert!(!dry_blend);
+                }
+                Some(Liquid::Lava) => {
+                    assert_eq!(part.alpha_mode, 0);
+                    assert!(part.min[0] >= 3.5 && part.max[0] <= 4.5);
+                }
+                None if part.alpha_mode == 2 => {
+                    assert!(part.min[0] >= 7.5 && part.max[0] <= 8.5);
+                    dry_blend = true;
+                }
+                None => {}
+            }
+        }
+        assert!(dry_blend);
+        assert!(batch.parts.iter().any(|part| {
+            part.cut_side == CutSide::NegX
+                && part.cut_group == CutGroup::Water
+                && part.liquid == Some(Liquid::Water)
+        }));
+    }
 
     #[test]
     fn a_stone_chunk_meshes_against_the_pack_atlas() {
@@ -121,8 +194,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(output.output.chunk_coord, Some((0, 0, 0)));
-        assert_eq!(output.output.bounds, bounds);
+        assert_eq!(output.chunk_coord, Some((0, 0, 0)));
+        assert_eq!(output.bounds, bounds);
         assert!(!output.is_empty(), "the stone chunk produced no geometry");
     }
 }

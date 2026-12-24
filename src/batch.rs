@@ -1,7 +1,9 @@
 //! Renderer-neutral, independently owned upload batches.
 use std::collections::{HashMap, hash_map::Entry};
 
-use nucleation::meshing::{MeshLayer, MeshOutput};
+use nucleation::meshing::MeshLayer;
+use schematic_mesher::mesh_output::GreedyMaterialOutput;
+use schematic_mesher::{BoundingBox, TextureAtlas};
 
 use crate::{PreviewInfo, meshing::font};
 
@@ -39,6 +41,12 @@ pub enum CutGroup {
     HoneyBlock,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Liquid {
+    Water,
+    Lava,
+}
+
 /// A draw into a batch's packed geometry. Offsets are measured in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshPart {
@@ -56,6 +64,8 @@ pub struct MeshPart {
     /// boundary cell. A water cell has two: its front and its back face.
     pub cut_side: CutSide,
     pub cut_group: CutGroup,
+    /// Set for fluid geometry, including the water of waterlogged blocks.
+    pub liquid: Option<Liquid>,
     /// Actual meshed-geometry bounds of this part in block-center coordinates,
     /// the same space as the batch `origin`/`extent` convention.
     pub min: [f32; 3],
@@ -100,6 +110,7 @@ pub(crate) struct TaggedLayer {
     pub(crate) layer: MeshLayer,
     pub(crate) cut_side: CutSide,
     pub(crate) cut_group: CutGroup,
+    pub(crate) liquid: Option<Liquid>,
 }
 
 impl TaggedLayer {
@@ -108,57 +119,91 @@ impl TaggedLayer {
             layer,
             cut_side: CutSide::None,
             cut_group: CutGroup::None,
+            liquid: None,
         }
     }
 }
 
-/// Mesher output with blend layers kept in draw order. Cut layers stay adjacent
-/// to the pass that produced them and carry their boundary and cull class.
-pub(crate) struct PreparedMesh {
-    pub(crate) output: MeshOutput,
+pub(crate) struct PreparedMaterial {
+    pub(crate) texture_path: String,
+    pub(crate) texture_png: Vec<u8>,
+    pub(crate) opaque: MeshLayer,
     pub(crate) transparent: Vec<TaggedLayer>,
-    pub(crate) greedy_transparent: Vec<Vec<TaggedLayer>>,
+}
+
+fn blend(layer: MeshLayer) -> Vec<TaggedLayer> {
+    if layer.indices.is_empty() {
+        Vec::new()
+    } else {
+        vec![TaggedLayer::untagged(layer)]
+    }
+}
+
+impl From<GreedyMaterialOutput> for PreparedMaterial {
+    fn from(material: GreedyMaterialOutput) -> Self {
+        Self {
+            texture_path: material.texture_path,
+            texture_png: material.texture_png,
+            opaque: material.opaque,
+            transparent: blend(material.transparent),
+        }
+    }
+}
+
+pub(crate) struct PreparedMesh {
+    pub(crate) opaque: MeshLayer,
+    pub(crate) lava: MeshLayer,
+    pub(crate) cutout: MeshLayer,
+    pub(crate) transparent: Vec<TaggedLayer>,
+    pub(crate) greedy_materials: Vec<PreparedMaterial>,
+    pub(crate) atlas: TextureAtlas,
+    pub(crate) bounds: BoundingBox,
+    pub(crate) chunk_coord: Option<(i32, i32, i32)>,
+}
+
+#[cfg(test)]
+impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
+    fn from(output: nucleation::meshing::MeshOutput) -> Self {
+        Self {
+            opaque: output.opaque,
+            lava: MeshLayer::new(),
+            cutout: output.cutout,
+            transparent: blend(output.transparent),
+            greedy_materials: output
+                .greedy_materials
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            atlas: output.atlas,
+            bounds: output.bounds,
+            chunk_coord: output.chunk_coord,
+        }
+    }
 }
 
 impl PreparedMesh {
-    pub(crate) fn from_output(mut output: MeshOutput) -> Self {
-        let transparent = if output.transparent.indices.is_empty() {
-            Vec::new()
-        } else {
-            vec![TaggedLayer::untagged(std::mem::take(
-                &mut output.transparent,
-            ))]
-        };
-        let greedy_transparent = output
-            .greedy_materials
-            .iter_mut()
-            .map(|material| {
-                let layer = std::mem::take(&mut material.transparent);
-                if layer.indices.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TaggedLayer::untagged(layer)]
-                }
-            })
-            .collect();
-        Self {
-            output,
-            transparent,
-            greedy_transparent,
-        }
+    pub(crate) fn layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
+        [
+            (&self.lava, 0, 0),
+            (&self.opaque, 0, 0),
+            (&self.cutout, 0, 1),
+        ]
+        .into_iter()
+        .chain(self.transparent.iter().map(|tag| (&tag.layer, 0, 2)))
+        .chain(self.greedy_materials.iter().enumerate().flat_map(|(i, m)| {
+            let texture = i as u32 + 1;
+            let alpha = u32::from(font::page(&m.texture_path).is_some());
+            std::iter::once((&m.opaque, texture, alpha)).chain(
+                m.transparent
+                    .iter()
+                    .map(move |tag| (&tag.layer, texture, 2)),
+            )
+        }))
+        .filter(|(layer, _, _)| !layer.indices.is_empty())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.output.opaque.indices.is_empty()
-            && self.output.cutout.indices.is_empty()
-            && self.transparent.iter().all(|l| l.layer.indices.is_empty())
-            && self.output.greedy_materials.iter().all(|material| {
-                material.opaque.indices.is_empty() && material.transparent.indices.is_empty()
-            })
-            && self
-                .greedy_transparent
-                .iter()
-                .all(|layers| layers.iter().all(|layer| layer.layer.indices.is_empty()))
+        self.layers().next().is_none()
     }
 }
 
@@ -198,34 +243,44 @@ impl BatchPacker {
         self.block_entity_count = block_entity_count;
     }
 
-    pub(crate) fn pack(&mut self, mesh: MeshOutput) -> Result<MeshBatch, String> {
-        self.pack_prepared(PreparedMesh::from_output(mesh))
+    pub(crate) fn pack(&mut self, mesh: impl Into<PreparedMesh>) -> Result<MeshBatch, String> {
+        self.pack_prepared(mesh.into())
     }
 
-    pub(crate) fn pack_prepared(&mut self, mesh: PreparedMesh) -> Result<MeshBatch, String> {
-        if mesh.output.greedy_materials.len() != mesh.greedy_transparent.len() {
-            return Err(INVALID.into());
-        }
-        let mut stats = PackStats::new();
-        stats.add_layer(&mesh.output.opaque)?;
-        stats.add_layer(&mesh.output.cutout)?;
-        for tagged in &mesh.transparent {
-            stats.add_layer(&tagged.layer)?;
-        }
-        for (material, layers) in mesh
-            .output
-            .greedy_materials
-            .iter()
-            .zip(&mesh.greedy_transparent)
-        {
-            stats.add_layer(&material.opaque)?;
-            for tagged in layers {
-                stats.add_layer(&tagged.layer)?;
+    fn texture(
+        &mut self,
+        batch: &mut MeshBatch,
+        key: String,
+        repeat: bool,
+        pixels: impl FnOnce() -> Result<(u32, u32, Vec<u8>), String>,
+    ) -> Result<u32, String> {
+        let next = self.textures.len() + 1;
+        match self.textures.entry(key) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let index = count(next)?;
+                let (width, height, pixels) = pixels()?;
+                batch.textures.push(Texture {
+                    index,
+                    width,
+                    height,
+                    pixels,
+                    repeat,
+                });
+                entry.insert(index);
+                Ok(index)
             }
         }
-        let (min, max) = stats.bounds();
+    }
+
+    pub(crate) fn pack_prepared(&mut self, mut mesh: PreparedMesh) -> Result<MeshBatch, String> {
+        let mut stats = PackStats::new();
+        for (layer, _, _) in mesh.layers() {
+            stats.add_layer(layer)?;
+        }
         let (vertex_count, index_count, part_count) =
             (stats.vertex_count, stats.index_count, stats.part_count);
+        let (min, max) = stats.bounds();
         let extent: [f32; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
         if extent.iter().any(|value| !value.is_finite()) {
             return Err(INVALID.into());
@@ -255,9 +310,9 @@ impl BatchPacker {
             textures: Vec::new(),
             origin: min,
             extent,
-            source_min: mesh.output.bounds.min,
-            source_max: mesh.output.bounds.max,
-            chunk_coord: mesh.output.chunk_coord,
+            source_min: mesh.bounds.min,
+            source_max: mesh.bounds.max,
+            chunk_coord: mesh.chunk_coord,
             vertex_count: count(vertex_count)?,
             index_count: count(index_count)?,
             info: PreviewInfo {
@@ -283,89 +338,42 @@ impl BatchPacker {
                 repeat: false,
             });
         }
-        append_layer(
-            &mut batch,
-            mesh.output.opaque,
-            0,
-            0,
-            CutSide::None,
-            CutGroup::None,
-        )?;
-        append_layer(
-            &mut batch,
-            mesh.output.cutout,
-            0,
-            1,
-            CutSide::None,
-            CutGroup::None,
-        )?;
+        let mut lava = TaggedLayer::untagged(mesh.lava);
+        lava.liquid = Some(Liquid::Lava);
+        append_layer(&mut batch, lava, 0, 0)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.opaque), 0, 0)?;
+        append_layer(&mut batch, TaggedLayer::untagged(mesh.cutout), 0, 1)?;
         for tagged in mesh.transparent {
-            append_layer(
-                &mut batch,
-                tagged.layer,
-                0,
-                2,
-                tagged.cut_side,
-                tagged.cut_group,
-            )?;
+            append_layer(&mut batch, tagged, 0, 2)?;
         }
-        let mut greedy: Vec<_> = mesh
-            .output
-            .greedy_materials
-            .into_iter()
-            .zip(mesh.greedy_transparent)
-            .collect();
-        greedy.sort_unstable_by(|(a, _), (b, _)| a.texture_path.cmp(&b.texture_path));
-        for (material, layers) in greedy {
-            if material.opaque.indices.is_empty()
-                && layers.iter().all(|layer| layer.layer.indices.is_empty())
-            {
+        mesh.greedy_materials
+            .sort_unstable_by(|a, b| a.texture_path.cmp(&b.texture_path));
+        for material in mesh.greedy_materials {
+            if material.opaque.indices.is_empty() && material.transparent.is_empty() {
                 continue;
             }
-            let next = count(self.textures.len() + 1)?;
             let page = font::page(&material.texture_path);
-            let texture_index = match self.textures.entry(material.texture_path) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let (width, height, pixels) = if let Some(page) = page {
-                        (font::SIDE, font::SIDE, font::pixels(page))
-                    } else {
-                        let image = image::load_from_memory_with_format(
-                            &material.texture_png,
-                            image::ImageFormat::Png,
-                        )
-                        .map_err(|error| format!("Unable to read a block texture: {error}"))?
-                        .into_rgba8();
-                        (image.width(), image.height(), image.into_raw())
-                    };
-                    batch.textures.push(Texture {
-                        index: next,
-                        width,
-                        height,
-                        pixels,
-                        repeat: page.is_none(),
-                    });
-                    entry.insert(next);
-                    next
-                }
-            };
+            let texture_index =
+                self.texture(&mut batch, material.texture_path, page.is_none(), || {
+                    if let Some(page) = page {
+                        return Ok((font::SIDE, font::SIDE, font::pixels(page)));
+                    }
+                    let image = image::load_from_memory_with_format(
+                        &material.texture_png,
+                        image::ImageFormat::Png,
+                    )
+                    .map_err(|error| format!("Unable to read a block texture: {error}"))?
+                    .into_rgba8();
+                    Ok((image.width(), image.height(), image.into_raw()))
+                })?;
             append_layer(
                 &mut batch,
-                material.opaque,
+                TaggedLayer::untagged(material.opaque),
                 texture_index,
                 u32::from(page.is_some()),
-                CutSide::None,
-                CutGroup::None,
             )?;
-            for tagged in layers {
-                append_layer(
-                    &mut batch,
-                    tagged.layer,
-                    texture_index,
-                    2,
-                    tagged.cut_side,
-                    tagged.cut_group,
-                )?;
+            for tagged in material.transparent {
+                append_layer(&mut batch, tagged, texture_index, 2)?;
             }
         }
         batch.info.texture_count = count(self.textures.len() + 1)?;
@@ -464,12 +472,16 @@ fn index_size(layer: &MeshLayer) -> usize {
 
 fn append_layer(
     batch: &mut MeshBatch,
-    layer: MeshLayer,
+    tagged: TaggedLayer,
     texture_index: u32,
     alpha_mode: u32,
-    cut_side: CutSide,
-    cut_group: CutGroup,
 ) -> Result<(), String> {
+    let TaggedLayer {
+        layer,
+        cut_side,
+        cut_group,
+        liquid,
+    } = tagged;
     if layer.indices.is_empty() {
         return Ok(());
     }
@@ -548,6 +560,7 @@ fn append_layer(
         texture_index,
         cut_side,
         cut_group,
+        liquid,
         min,
         max,
     });

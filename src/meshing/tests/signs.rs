@@ -171,7 +171,7 @@ fn collect_boards(fixtures: &[Fixture], meshes: super::super::ChunkMeshes<'_>) -
     for mesh in meshes {
         let mesh = mesh.unwrap();
         let font = mesh.atlas.get_region(super::super::sign_board::FONT_TILE);
-        for (layer, texture_index, _) in parts(&mesh) {
+        for (layer, texture_index, _) in mesh.layers() {
             let font_sheet = texture_index != 0
                 && mesh
                     .greedy_materials

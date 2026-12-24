@@ -5,12 +5,12 @@ use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::mesher::{Mesh, element::MeshBuilder, face_culler::FaceCuller, liquid};
 use schematic_mesher::resolver::{ModelResolver, StateResolver};
 use schematic_mesher::{
-    BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MeshOutput, MesherConfig,
-    ResourcePack, TextureAtlas,
+    BlockPosition, BoundingBox, Direction, InputBlock, MeshLayer, MesherConfig, ResourcePack,
+    TextureAtlas,
 };
 
 use super::EntityInstance;
-use crate::batch::{CutGroup, CutSide, PreparedMesh, TaggedLayer};
+use crate::batch::{CutGroup, CutSide, Liquid, PreparedMesh, TaggedLayer};
 
 /// Greedy materials have no alpha-test layer. States that can emit a binary-alpha
 /// face remain in the atlas builder, while their opaque faces stay identical.
@@ -82,6 +82,22 @@ enum Pass {
     Atlas,
 }
 
+impl Pass {
+    fn opaque(self, mesh: &mut PreparedMesh) -> &mut MeshLayer {
+        if self == Self::Fluids {
+            &mut mesh.lava
+        } else {
+            &mut mesh.opaque
+        }
+    }
+
+    fn blended(self, layer: MeshLayer) -> TaggedLayer {
+        let mut tagged = TaggedLayer::untagged(layer);
+        tagged.liquid = (self == Self::Fluids).then_some(Liquid::Water);
+        tagged
+    }
+}
+
 /// The borrowed inputs for one mesh build, named at the call site.
 pub(crate) struct MeshParams<'a> {
     pub(crate) pack: &'a ResourcePack,
@@ -104,23 +120,15 @@ pub(crate) struct MeshParams<'a> {
     pub(crate) font: Option<&'a super::sign_board::Metrics>,
 }
 
-pub(crate) fn mesh(params: MeshParams<'_>) -> Result<MeshOutput, String> {
-    Ok(build(params, false)?.0)
+pub(crate) fn mesh(params: MeshParams<'_>) -> Result<PreparedMesh, String> {
+    build(params, false)
 }
 
 pub(crate) fn mesh_columns(params: MeshParams<'_>) -> Result<PreparedMesh, String> {
-    let (output, transparent, greedy_transparent) = build(params, true)?;
-    Ok(PreparedMesh {
-        output,
-        transparent,
-        greedy_transparent,
-    })
+    build(params, true)
 }
 
-fn build(
-    params: MeshParams<'_>,
-    column_cuts: bool,
-) -> Result<(MeshOutput, Vec<TaggedLayer>, Vec<Vec<TaggedLayer>>), String> {
+fn build(params: MeshParams<'_>, column_cuts: bool) -> Result<PreparedMesh, String> {
     let MeshParams {
         pack,
         config,
@@ -150,16 +158,15 @@ fn build(
             liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
         })
         .collect();
-    let mut output = MeshOutput {
+    let mut output = PreparedMesh {
         opaque: MeshLayer::new(),
+        lava: MeshLayer::new(),
         cutout: MeshLayer::new(),
-        transparent: MeshLayer::new(),
+        transparent: Vec::new(),
         atlas: atlas_metadata(shared_atlas),
         greedy_materials: Vec::new(),
-        animated_textures: Vec::new(),
         bounds,
         chunk_coord: None,
-        lod_level: 0,
     };
     let mut atlas_config = config.clone();
     atlas_config.greedy_meshing = false;
@@ -198,8 +205,6 @@ fn build(
         .as_ref()
         .filter(|_| config.cull_hidden_faces)
         .map(|cuts| FaceCuller::new(pack, &cuts.context));
-    let mut transparent_layers: Vec<TaggedLayer> = Vec::new();
-    let mut greedy_transparent: Vec<Vec<TaggedLayer>> = Vec::new();
     let mut boards: Vec<(BlockPosition, usize)> = Vec::new();
     // A second builder is only needed for cutout/missing-texture states in greedy
     // mode. Finish each builder before starting the next to bound scratch memory.
@@ -214,25 +219,17 @@ fn build(
             if let Some(cuts) = &cuts {
                 main.retain(|quad| cuts.column.side(quad) == CutSide::None, true);
             }
-            append_layer(&mut output.opaque, main.opaque)?;
+            append_layer(pass.opaque(&mut output), main.opaque)?;
             append_layer(&mut output.cutout, main.cutout)?;
-            if column_cuts {
+            if pass == Pass::Fluids || column_cuts {
                 if !main.transparent.indices.is_empty() {
-                    transparent_layers.push(TaggedLayer::untagged(main.transparent));
+                    output.transparent.push(pass.blended(main.transparent));
                 }
             } else {
-                append_layer(&mut output.transparent, main.transparent)?;
+                append_blend(&mut output, main.transparent)?;
             }
-            for mut material in main.materials {
-                if column_cuts {
-                    let layer = std::mem::take(&mut material.transparent);
-                    greedy_transparent.push(if layer.indices.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![TaggedLayer::untagged(layer)]
-                    });
-                }
-                output.greedy_materials.push(material);
+            for material in main.materials {
+                output.greedy_materials.push(material.into());
             }
         }
         if let Some(cuts) = &cuts
@@ -244,14 +241,7 @@ fn build(
                 None,
             )?
         {
-            cuts.merge(
-                pass,
-                cut,
-                &passes,
-                &mut output,
-                &mut transparent_layers,
-                &mut greedy_transparent,
-            )?;
+            cuts.merge(pass, cut, &passes, &mut output)?;
         }
     }
     if !entities.is_empty() {
@@ -287,10 +277,10 @@ fn build(
             append_layer(&mut output.cutout, cutout)?;
             if column_cuts {
                 if !transparent.indices.is_empty() {
-                    transparent_layers.push(TaggedLayer::untagged(transparent));
+                    output.transparent.push(TaggedLayer::untagged(transparent));
                 }
             } else {
-                append_layer(&mut output.transparent, transparent)?;
+                append_blend(&mut output, transparent)?;
             }
         }
         output.atlas = supplied;
@@ -309,28 +299,35 @@ fn build(
             );
         }
         for page in pages.into_iter().map(super::font::material) {
-            if column_cuts {
-                greedy_transparent.push(Vec::new());
-            }
-            output.greedy_materials.push(page);
+            output.greedy_materials.push(page.into());
         }
     }
     tighten_layer(&mut output.opaque);
     tighten_layer(&mut output.cutout);
-    tighten_layer(&mut output.transparent);
+    tighten_layer(&mut output.lava);
     for material in &mut output.greedy_materials {
         tighten_layer(&mut material.opaque);
-        tighten_layer(&mut material.transparent);
-    }
-    for tagged in &mut transparent_layers {
-        tighten_layer(&mut tagged.layer);
-    }
-    for layers in &mut greedy_transparent {
-        for tagged in layers {
+        for tagged in &mut material.transparent {
             tighten_layer(&mut tagged.layer);
         }
     }
-    Ok((output, transparent_layers, greedy_transparent))
+    for tagged in &mut output.transparent {
+        tighten_layer(&mut tagged.layer);
+    }
+    Ok(output)
+}
+
+fn append_blend(output: &mut PreparedMesh, layer: MeshLayer) -> Result<(), String> {
+    if !layer.indices.is_empty() {
+        if let Some(last) = output.transparent.last_mut()
+            && last.liquid.is_none()
+        {
+            append_layer(&mut last.layer, layer)?;
+        } else {
+            output.transparent.push(TaggedLayer::untagged(layer));
+        }
+    }
+    Ok(())
 }
 
 /// Inputs shared by every builder pass of one build.
@@ -617,24 +614,17 @@ impl<'s> ColumnCuts<'s> {
         pass: Pass,
         mut cut: PassOutput,
         passes: &Passes<'_>,
-        output: &mut MeshOutput,
-        transparent_layers: &mut Vec<TaggedLayer>,
-        greedy_transparent: &mut Vec<Vec<TaggedLayer>>,
+        output: &mut PreparedMesh,
     ) -> Result<(), String> {
         cut.retain(|quad| self.column.side(quad) != CutSide::None, false);
         if pass == Pass::Fluids {
             self.restore_fluid_walls(passes, &output.atlas, &mut cut);
         }
-        append_layer(&mut output.opaque, cut.opaque)?;
+        append_layer(pass.opaque(output), cut.opaque)?;
         append_layer(&mut output.cutout, cut.cutout)?;
-        let groups = if pass == Pass::Fluids {
-            &self.fluid_groups
-        } else {
-            &self.dry_groups
-        };
-        transparent_layers.extend(self.split(cut.transparent, groups));
+        output.transparent.extend(self.split(cut.transparent, pass));
         for mut material in cut.materials {
-            let layers = self.split(std::mem::take(&mut material.transparent), groups);
+            let layers = self.split(std::mem::take(&mut material.transparent), pass);
             match output
                 .greedy_materials
                 .iter()
@@ -642,11 +632,12 @@ impl<'s> ColumnCuts<'s> {
             {
                 Some(index) => {
                     append_layer(&mut output.greedy_materials[index].opaque, material.opaque)?;
-                    greedy_transparent[index].extend(layers);
+                    output.greedy_materials[index].transparent.extend(layers);
                 }
                 None => {
+                    let mut material = crate::batch::PreparedMaterial::from(material);
+                    material.transparent = layers;
                     output.greedy_materials.push(material);
-                    greedy_transparent.push(layers);
                 }
             }
         }
@@ -655,20 +646,21 @@ impl<'s> ColumnCuts<'s> {
 
     /// Splits blended cut faces into one part per side and cull group, each
     /// quad covering one edge cell. Faces without a grouped cell stay whole.
-    fn split(
-        &self,
-        layer: MeshLayer,
-        groups: &FxHashMap<BlockPosition, CutGroup>,
-    ) -> Vec<TaggedLayer> {
+    fn split(&self, layer: MeshLayer, pass: Pass) -> Vec<TaggedLayer> {
+        let groups = if pass == Pass::Fluids {
+            &self.fluid_groups
+        } else {
+            &self.dry_groups
+        };
         if layer.indices.is_empty() {
             return Vec::new();
         }
         if groups.is_empty() {
-            return vec![TaggedLayer::untagged(layer)];
+            return vec![pass.blended(layer)];
         }
         let Some(quads) = quad_layout(&layer) else {
             debug_assert!(false, "schematic-mesher emitted shared quad vertices");
-            return vec![TaggedLayer::untagged(layer)];
+            return vec![pass.blended(layer)];
         };
         let mut kept = MeshLayer::new();
         let mut cuts: std::collections::BTreeMap<(CutSide, CutGroup), MeshLayer> =
@@ -703,14 +695,14 @@ impl<'s> ColumnCuts<'s> {
         }
         let mut result = Vec::with_capacity(cuts.len() + 1);
         if !kept.indices.is_empty() {
-            result.push(TaggedLayer::untagged(kept));
+            result.push(pass.blended(kept));
         }
         result.extend(
             cuts.into_iter()
                 .map(|((cut_side, cut_group), layer)| TaggedLayer {
-                    layer,
                     cut_side,
                     cut_group,
+                    ..pass.blended(layer)
                 }),
         );
         result
