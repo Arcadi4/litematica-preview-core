@@ -239,23 +239,36 @@ impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
 
 impl PreparedMesh {
     pub(crate) fn layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
+        self.tagged_layers().map(|(layer, _)| layer)
+    }
+
+    pub(crate) fn dry_layers(&self) -> impl Iterator<Item = (&MeshLayer, u32, u32)> {
+        self.tagged_layers()
+            .filter_map(|(layer, liquid)| liquid.is_none().then_some(layer))
+    }
+
+    fn tagged_layers(&self) -> impl Iterator<Item = ((&MeshLayer, u32, u32), Option<Liquid>)> {
         [
-            (&self.lava, 0, 0),
-            (&self.opaque, 0, 0),
-            (&self.cutout, 0, 1),
+            ((&self.lava, 0, 0), Some(Liquid::Lava)),
+            ((&self.opaque, 0, 0), None),
+            ((&self.cutout, 0, 1), None),
         ]
         .into_iter()
-        .chain(self.transparent.iter().map(|tag| (&tag.layer, 0, 2)))
+        .chain(
+            self.transparent
+                .iter()
+                .map(|tag| ((&tag.layer, 0, 2), tag.liquid)),
+        )
         .chain(self.greedy_materials.iter().enumerate().flat_map(|(i, m)| {
             let texture = i as u32 + 1;
             let alpha = u32::from(font::page(&m.texture_path).is_some());
-            std::iter::once((&m.opaque, texture, alpha)).chain(
+            std::iter::once(((&m.opaque, texture, alpha), None)).chain(
                 m.transparent
                     .iter()
-                    .map(move |tag| (&tag.layer, texture, 2)),
+                    .map(move |tag| ((&tag.layer, texture, 2), tag.liquid)),
             )
         }))
-        .filter(|(layer, _, _)| !layer.indices.is_empty())
+        .filter(|((layer, _, _), _)| !layer.indices.is_empty())
     }
 
     pub(crate) fn is_empty(&self) -> bool {

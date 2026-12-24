@@ -702,10 +702,11 @@ fn merge_caps(
     }
 }
 
-// A model may omit cullface even on its upper boundary.
+// A model may omit cullface even on its upper boundary. Liquid surfaces do not count: they can
+// be hidden, and high water reaches the same plane as its host.
 fn visible_tops(mesh: &PreparedMesh, culler: &FaceCuller<'_>) -> FxHashSet<[u32; 5]> {
     let mut visible = FxHashSet::default();
-    for (layer, texture, _) in mesh.layers() {
+    for (layer, texture, _) in mesh.dry_layers() {
         for index in 0..layer.positions.len() / 4 {
             let base = index * 4;
             if layer.normals[base][1] < 0.9999 {

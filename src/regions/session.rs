@@ -1104,6 +1104,55 @@ mod tests {
     }
 
     #[test]
+    fn high_water_does_not_stand_in_for_the_covered_slab_it_floods() {
+        use crate::Liquid;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let resources = pack.pack_mut();
+        let models = resources.models.get_mut("minecraft").unwrap();
+        let mut slab = models["block/packed_ice"].clone();
+        slab.elements[0].from[1] = 8.0;
+        for face in slab.elements[0].faces.values_mut() {
+            face.texture = "block/stone".into();
+        }
+        models.insert("block/packed_ice".into(), slab);
+        let slab = "minecraft:packed_ice[waterlogged=true]";
+        let mut blocks = vec![([4, 0, 4], slab), ([4, 1, 4], "minecraft:stone")];
+        for x in [3, 5] {
+            for y in 0..2 {
+                blocks.push(([x, y, 4], "minecraft:water"));
+            }
+        }
+        let mut session = column(&pack, &blocks, true);
+        let batch = column_batch(&mut session);
+        assert_cap_ranges(&batch);
+        let lifted = batch.parts.iter().any(|part| {
+            let bytes = &batch.geometry[part.vertex_offset..part.index_offset];
+            part.liquid == Some(Liquid::Water)
+                && !part.cap
+                && bytes.chunks_exact(4 * 24).any(|quad| {
+                    quad.chunks_exact(24).all(|vertex| {
+                        let at = |axis: usize| {
+                            let value = [vertex[axis * 2], vertex[axis * 2 + 1]];
+                            batch.origin[axis]
+                                + batch.extent[axis] * f32::from(u16::from_le_bytes(value))
+                                    / 65535.0
+                        };
+                        (at(0) - 4.0).abs() < 0.51 && (at(1) - 0.5).abs() < 0.001
+                    })
+                })
+        });
+        assert!(lifted, "the neighbours lift the flooded cell's surface");
+        let dry: Vec<_> = batch
+            .caps
+            .iter()
+            .filter(|range| batch.parts[range.part].liquid.is_none())
+            .map(|range| (range.layer, range.index_count))
+            .collect();
+        assert_eq!(dry, [(0, 6)]);
+    }
+
+    #[test]
     fn a_covered_upper_slab_with_no_other_faces_still_returns_a_batch() {
         use schematic_mesher::Direction;
 
