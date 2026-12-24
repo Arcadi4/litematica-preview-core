@@ -1,5 +1,6 @@
 //! Renderer-neutral, independently owned upload batches.
 use std::collections::{HashMap, hash_map::Entry};
+use std::ops::Range;
 
 use nucleation::meshing::MeshLayer;
 use schematic_mesher::mesh_output::GreedyMaterialOutput;
@@ -104,7 +105,8 @@ pub struct MeshBatch {
     /// 28: float3 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
     pub vertex_stride: u32,
     pub parts: Vec<MeshPart>,
-    /// Sorted by part and layer. All cap parts follow the ordinary geometry.
+    /// Sorted by part and layer. All cap parts follow the ordinary geometry in storage; see
+    /// [`Self::draws`] for the order to draw them in.
     pub caps: Vec<CapRange>,
     pub textures: Vec<Texture>,
     pub origin: [f32; 3],
@@ -119,6 +121,30 @@ pub struct MeshBatch {
     /// Geometry statistics describe this batch. Block counts describe the
     /// source; texture_count includes all distinct textures published so far.
     pub info: PreviewInfo,
+}
+
+impl MeshBatch {
+    /// The parts to draw, each with its part-local index range, in blending order. `ceiling`
+    /// adds the caps of that layer; the host still clips ordinary parts above it.
+    ///
+    /// Blended parts are unsorted, so exposed liquid caps come before every ordinary part and
+    /// panes blend over them. Dry caps come last. `caps` keeps its storage order.
+    pub fn draws(&self, ceiling: Option<i32>) -> impl Iterator<Item = (&MeshPart, Range<u32>)> {
+        let caps = move |liquid: bool| {
+            self.caps
+                .iter()
+                .filter(move |range| Some(range.layer) == ceiling)
+                .map(|range| {
+                    let end = range.first_index + range.index_count;
+                    (&self.parts[range.part], range.first_index..end)
+                })
+                .filter(move |(part, _)| part.liquid.is_some() == liquid)
+        };
+        let ordinary = self.parts.iter().filter(|part| !part.cap);
+        caps(true)
+            .chain(ordinary.map(|part| (part, 0..part.index_count)))
+            .chain(caps(false))
+    }
 }
 
 /// One alpha-blended layer, optionally restricted to a column cut face.

@@ -97,8 +97,12 @@ session-level greedy textures and the uploaded atlas.
 
 Use `RegionSession::open_columns` with `caps: true` to cut a world at a
 source block layer. Draw ordinary parts up to the ceiling and only the
-`batch.caps` ranges for that layer. Ranges use part-local index offsets and
-are sorted by part, then layer. A batch can contain only caps. Bounds and
+`batch.caps` ranges for that layer. `batch.draws(Some(layer))` yields both in
+order. Caps are stored after ordinary parts, so a host that keeps its own draw
+list must reorder them: selected liquid caps, then ordinary parts in stored
+order, then selected dry caps. Otherwise exposed water covers the glass in
+front of it. Ranges use part-local index offsets and are sorted by part, then
+layer. A batch can contain only caps. Bounds and
 resident bytes include caps, but vertex, index, triangle and part counts do
 not. `RegionSession::open` ignores `caps`.
 

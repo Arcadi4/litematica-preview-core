@@ -1071,6 +1071,39 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_draws_water_before_glass_and_dry_caps_last() {
+        use crate::Liquid;
+
+        let pack = crate::meshing::tests::test_pack();
+        let blocks = [
+            ([4, 0, 4], "minecraft:water"),
+            ([4, 1, 4], "minecraft:water"),
+            ([6, 0, 4], "minecraft:glass"),
+            ([8, 0, 4], "minecraft:white_stained_glass"),
+            ([8, 1, 4], "minecraft:white_stained_glass"),
+        ];
+        let mut session = column(&pack, &blocks, true);
+        let batch = column_batch(&mut session);
+        assert_cap_ranges(&batch);
+        let order = |ceiling| -> Vec<_> {
+            batch
+                .draws(ceiling)
+                .filter(|(part, _)| part.alpha_mode == 2)
+                .map(|(part, indices)| (part.cap, part.liquid, indices.len()))
+                .collect()
+        };
+        let ordinary = order(None);
+        assert!(ordinary.iter().all(|draw| !draw.0));
+        let dry = ordinary.iter().position(|draw| draw.1.is_none()).unwrap();
+        assert!(dry > 0 && ordinary[dry..].iter().all(|draw| draw.1.is_none()));
+        let cut = order(Some(0));
+        assert_eq!(cut[0], (true, Some(Liquid::Water), 6));
+        assert_eq!(cut[1..=ordinary.len()], ordinary);
+        assert_eq!(cut[ordinary.len() + 1..], [(true, None, 6)]);
+        assert_eq!(order(Some(1)), ordinary);
+    }
+
+    #[test]
     fn a_covered_upper_slab_with_no_other_faces_still_returns_a_batch() {
         use schematic_mesher::Direction;
 

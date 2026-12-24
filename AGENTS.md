@@ -101,5 +101,7 @@ There is no Node.js tooling; every task is a cargo command.
   With `caps` enabled, cap parts follow ordinary parts. Their layer ranges
   cover only hidden tops. Bounds and resident bytes include them, but geometry
   counts do not. Water and lava never share parts with dry geometry.
+  Hosts draw exposed liquid caps before ordinary parts and dry caps last, as
+  `MeshBatch::draws` does.
 - `panic = "unwind"` is required: hosts recover from a panic in this crate, so a
   malformed schematic must not terminate their process or poison a cached pack.
