@@ -429,3 +429,39 @@ fn parts_keep_layers_and_alpha_classes_separate() {
     );
     assert_matches_raw(&batch, &model());
 }
+
+#[test]
+fn a_still_liquid_uses_the_first_listed_frame_of_its_sheet() {
+    use schematic_mesher::resource_pack::texture::{TextureData, parse_mcmeta};
+
+    // Every tile holds its own row-major index.
+    let sheet = |[columns, rows]: [u32; 2], [w, h]: [u32; 2], meta: &str| {
+        let mut pixels = Vec::new();
+        for y in 0..rows * h {
+            for x in 0..columns * w {
+                pixels.extend_from_slice(&[(y / h * columns + x / w) as u8; 4]);
+            }
+        }
+        let mut texture = TextureData::new(columns * w, rows * h, pixels);
+        let meta = format!(r#"{{"animation":{{{meta}}}}}"#);
+        texture.apply_mcmeta(parse_mcmeta(&meta).unwrap());
+        super::still_frame(&texture)
+    };
+    let tile = |index: u8, [w, h]: [u32; 2]| (w, h, vec![index; (w * h * 4) as usize]);
+    let square = [16, 16];
+    for (grid, size, meta, index) in [
+        ([2, 1], square, r#""frames":[1,0]"#, 1),
+        ([1, 2], square, r#""frames":[1,0]"#, 1),
+        ([1, 3], square, "", 0),
+        ([2, 2], square, r#""width":16,"height":16,"frames":[2]"#, 2),
+        ([1, 3], [16, 8], r#""height":8,"frames":[{"index":2}]"#, 2),
+        ([3, 1], [8, 16], r#""width":8,"frames":[1]"#, 1),
+        ([2, 1], square, r#""frames":[9]"#, 0),
+        ([2, 1], square, r#""width":0,"height":99,"frames":[1]"#, 1),
+    ] {
+        assert!(
+            sheet(grid, size, meta) == tile(index, size),
+            "{grid:?} {size:?} {meta}"
+        );
+    }
+}

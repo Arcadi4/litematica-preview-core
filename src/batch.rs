@@ -462,32 +462,44 @@ impl BatchPacker {
     }
 }
 
+/// The frame an animated texture starts on. Frame sizes follow Minecraft, and frames count
+/// row by row. Sizes or indices outside the sheet fall back to a square or the first frame.
 fn still_frame(texture: &TextureData) -> (u32, u32, Vec<u8>) {
-    let side = texture.width.min(texture.height);
-    let row = texture.width as usize * 4;
-    let width = side as usize * 4;
-    let frame_bytes = width * side as usize;
-    let first = texture
-        .animation
-        .as_ref()
-        .and_then(|meta| meta.frames.as_ref())
-        .and_then(|frames| frames.first())
-        .map_or(0, |frame| frame.index as usize);
-    let pixels = if row == width {
-        texture
-            .pixels
-            .chunks_exact(frame_bytes)
-            .nth(first)
-            .unwrap_or(&texture.pixels[..frame_bytes])
-            .to_vec()
-    } else {
-        let mut pixels = Vec::with_capacity(frame_bytes);
-        for row in texture.pixels.chunks_exact(row) {
-            pixels.extend_from_slice(&row[..width]);
-        }
-        pixels
+    let (sheet_width, sheet_height) = (texture.width, texture.height);
+    let square = sheet_width.min(sheet_height);
+    let meta = texture.animation.as_ref();
+    let (width, height) = match meta.map_or((None, None), |m| (m.frame_width, m.frame_height)) {
+        (None, None) => (square, square),
+        (width, height) => (width.unwrap_or(sheet_width), height.unwrap_or(sheet_height)),
     };
-    (side, side, pixels)
+    let fits = (1..=sheet_width).contains(&width) && (1..=sheet_height).contains(&height);
+    let (width, height) = if fits {
+        (width, height)
+    } else {
+        (square, square)
+    };
+    let columns = sheet_width / width;
+    let first = meta
+        .and_then(|meta| meta.frames.as_ref()?.first())
+        .map_or(0, |frame| frame.index);
+    let first = if first < columns * (sheet_height / height) {
+        first
+    } else {
+        0
+    };
+    let left = (first % columns * width) as usize * 4;
+    let top = (first / columns * height) as usize;
+    let row = width as usize * 4;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for line in texture
+        .pixels
+        .chunks_exact(sheet_width as usize * 4)
+        .skip(top)
+        .take(height as usize)
+    {
+        pixels.extend_from_slice(&line[left..left + row]);
+    }
+    (width, height, pixels)
 }
 
 struct PackStats {
