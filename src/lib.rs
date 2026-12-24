@@ -19,6 +19,7 @@ mod stream;
 use batch::BatchPacker;
 pub use batch::{CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
 pub use decode::{DecodeFailure, decode};
+pub use meshing::atlas::MaterialMaps;
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
 pub use stream::MeshStream;
 
