@@ -14,12 +14,17 @@ mod decode;
 mod meshing;
 mod parallel;
 mod regions;
+mod shaded_caps;
+mod shading;
 mod sign_text;
 mod stream;
 use batch::BatchPacker;
 pub use batch::{CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
 pub use decode::{DecodeFailure, decode};
+pub use meshing::atlas::MaterialMaps;
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
+pub use shaded_caps::{CapRow, ExposedCaps, ShadedCaps};
+pub use shading::{BlockRule, PartClass, RenderLayer, SHADER_VERTEX_STRIDE, ShaderRules};
 pub use stream::MeshStream;
 
 /// Decoded occupied blocks and entities; mesh streams borrow this source.
@@ -169,7 +174,7 @@ pub fn load_chunks(
     }
     on_progress(0, total)?;
     let mut chunks =
-        meshing::ChunkMeshes::from_source(&source.source, pack, &mesh_config(), &current)?;
+        meshing::ChunkMeshes::from_source(&source.source, pack, &mesh_config(), None, &current)?;
     let mut packer = BatchPacker::new(
         Some(Texture {
             index: 0,

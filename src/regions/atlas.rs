@@ -62,6 +62,13 @@ impl PackAtlas {
         })
     }
 
+    /// Build the normal and specular atlases matching this atlas. `pack` must
+    /// be the pack it was built from. Works before and after
+    /// [`Self::take_texture`].
+    pub fn material_maps(&self, pack: &ResourcePackSource) -> meshing::atlas::MaterialMaps {
+        meshing::atlas::material_maps(pack.pack(), &self.atlas)
+    }
+
     pub(crate) fn atlas(&self) -> &TextureAtlas {
         &self.atlas
     }
@@ -76,12 +83,14 @@ fn pack_atlas(
     config.atlas_max_size = max_side;
     let mut tiles = meshing::atlas::TileSet::new(pack.pack(), &config)?;
     // Every block-model, entity and particle texture is addressable even when
-    // no discovered state happens to reference it.
+    // no discovered state happens to reference it. Normal and specular maps
+    // belong to their base tile instead.
     for name in pack.list_textures() {
         let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
-        if bare.starts_with("block/")
+        if (bare.starts_with("block/")
             || bare.starts_with("entity/")
-            || bare.starts_with("particle/")
+            || bare.starts_with("particle/"))
+            && !meshing::atlas::is_material_map(pack.pack(), &name)
         {
             tiles.add_extra_texture(pack.pack(), &name);
         }
@@ -330,6 +339,42 @@ mod tests {
                 .any(|key| key.contains("filler")),
             "the fallback atlas skips the exhaustive texture pass"
         );
+    }
+
+    #[test]
+    fn material_maps_stay_out_of_the_block_atlas() {
+        use schematic_mesher::resource_pack::TextureData;
+
+        let mut raw = schematic_mesher::ResourcePack::new();
+        for (path, value) in [
+            ("block/stone", 10u8),
+            ("block/stone_n", 20),
+            ("block/stone_s", 30),
+            ("block/foo_s", 40),
+        ] {
+            let texture = TextureData::new(16, 16, vec![value; 16 * 16 * 4]);
+            raw.add_texture("minecraft", path, texture);
+        }
+        let pack = ResourcePackSource::from_resource_pack(raw);
+        let mut atlas = PackAtlas::build_for_states(&pack, &[], 1_024).unwrap();
+        assert!(atlas.atlas().contains("block/stone"));
+        assert!(!atlas.atlas().contains("block/stone_n"));
+        assert!(!atlas.atlas().contains("block/stone_s"));
+        assert!(
+            atlas.atlas().contains("block/foo_s"),
+            "a texture without a base is an ordinary tile"
+        );
+
+        atlas.take_texture().expect("first-use pixels");
+        let maps = atlas.material_maps(&pack);
+        let [left, top, ..] = region(atlas.atlas(), "block/stone");
+        for (map, value) in [(maps.normal, 20u8), (maps.specular, 30)] {
+            let map = map.expect("the pack has this map");
+            let x = (left * map.width as f32) as usize;
+            let y = (top * map.height as f32) as usize;
+            let offset = (y * map.width as usize + x) * 4;
+            assert_eq!(map.pixels[offset..offset + 4], [value; 4]);
+        }
     }
 
     #[test]

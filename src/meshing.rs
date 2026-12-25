@@ -3,6 +3,7 @@
 //! Nucleation 0.10.14 block/entity and chunk scheduling; the MIT license
 //! and copyright notice are in ThirdParty/Nucleation-LICENSE.txt.
 use crate::batch::PreparedMesh;
+use crate::shading::{BlockRule, ShaderRules};
 use crate::sign_text::{self, SignText};
 use nucleation::meshing::player_heads::{self, PlayerProfile};
 use nucleation::meshing::{MeshConfig, ResourcePackSource};
@@ -11,11 +12,13 @@ use schematic_mesher::resolver::ModelResolver;
 use schematic_mesher::{
     BlockPosition, BoundingBox, InputBlock, MesherConfig, ResourcePack, TextureAtlas,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 pub(crate) mod atlas;
 pub(crate) mod builder;
 pub(crate) mod font;
+pub(crate) mod light;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
@@ -851,7 +854,7 @@ impl CompactBlocks {
         let positioned: Vec<_> = self
             .palette
             .iter()
-            .map(|block| block.name.starts_with("entity:") || atlas::position_dependent(block))
+            .map(|block| block.name.starts_with(ENTITY_PREFIX) || atlas::position_dependent(block))
             .collect();
         let representatives = self
             .palette
@@ -891,67 +894,58 @@ impl CompactBlocks {
         .map_err(|error| format!("Unable to prepare schematic textures: {error}"))
     }
 
-    /// Visit the blocks that neighbor one chunk: the chunk itself plus the
-    /// one-block shell that face culling, corner ambient occlusion, and liquid
-    /// heights read through.
-    fn for_each_context<'a>(
-        &'a self,
-        coord: ChunkCoord,
+    /// The blocks with `min <= position < max`, chunk by chunk.
+    fn blocks_in(
+        &self,
         min: [i64; 3],
         max: [i64; 3],
-        mut visit: impl FnMut((BlockPosition, &'a InputBlock)),
-    ) {
-        for dx in -1i32..=1 {
-            for dy in -1i32..=1 {
-                for dz in -1i32..=1 {
-                    let (Some(x), Some(y), Some(z)) = (
-                        coord.0.checked_add(dx),
-                        coord.1.checked_add(dy),
-                        coord.2.checked_add(dz),
-                    ) else {
-                        continue;
-                    };
-                    let Ok(index) = self
-                        .chunks
-                        .binary_search_by_key(&(x, y, z), |(coord, _, _)| *coord)
-                    else {
-                        continue;
-                    };
-                    let (coord, blocks, _) = &self.chunks[index];
-                    let origin = self.origin_of(*coord);
-                    for (pos, state) in blocks.y_band(origin, min[1] - 1, max[1] + 1) {
-                        if i64::from(pos.x) >= min[0] - 1
-                            && i64::from(pos.x) < max[0] + 1
-                            && i64::from(pos.z) >= min[2] - 1
-                            && i64::from(pos.z) < max[2] + 1
-                        {
-                            visit((pos, &self.palette[state as usize]));
-                        }
-                    }
-                }
-            }
-        }
+    ) -> impl Iterator<Item = (BlockPosition, u32)> {
+        let chunks = |axis: usize| match self.chunk_size.map(i64::from) {
+            Some(size) => min[axis].div_euclid(size)..=(max[axis] - 1).div_euclid(size),
+            None => 0..=0,
+        };
+        let (xs, ys, zs) = (chunks(0), chunks(1), chunks(2));
+        xs.flat_map(move |x| {
+            let zs = zs.clone();
+            ys.clone()
+                .flat_map(move |y| zs.clone().map(move |z| [x, y, z]))
+        })
+        .filter_map(move |coord| {
+            let [x, y, z] = coord.map(|value| i32::try_from(value).ok());
+            let coord = (x?, y?, z?);
+            let index = self
+                .chunks
+                .binary_search_by_key(&coord, |(coord, _, _)| *coord)
+                .ok()?;
+            let blocks = &self.chunks[index].1;
+            Some(blocks.y_band(self.origin_of(coord), min[1], max[1]))
+        })
+        .flatten()
+        .filter(move |(position, _)| {
+            (min[0]..max[0]).contains(&i64::from(position.x))
+                && (min[2]..max[2]).contains(&i64::from(position.z))
+        })
     }
 
-    /// The complete halo one chunk is meshed against.
+    /// The complete halo one chunk is meshed against: the chunk itself plus the
+    /// one-block shell that face culling, corner ambient occlusion, and liquid
+    /// heights read through.
     fn context(&self, coord: ChunkCoord) -> Vec<(BlockPosition, &InputBlock)> {
+        let input =
+            |(position, state): (BlockPosition, u32)| (position, &self.palette[state as usize]);
         let Some(size) = self.chunk_size else {
             let Some((_, blocks, _)) = self.chunks.first() else {
                 return Vec::new();
             };
-            return blocks
-                .records([0; 3])
-                .map(|(pos, state)| (pos, &self.palette[state as usize]))
-                .collect();
+            return blocks.records([0; 3]).map(input).collect();
         };
         let (min, max) = chunk_bounds(coord, size);
+        let halo = || self.blocks_in(min.map(|value| value - 1), max.map(|value| value + 1));
         // Count before filling: the context spans the one-block shell around
         // the chunk, so sizing from the chunk's own blocks would grow a Vec
         // that is already several megabytes per worker.
-        let mut count = 0usize;
-        self.for_each_context(coord, min, max, |_| count += 1);
-        let mut context = Vec::with_capacity(count);
-        self.for_each_context(coord, min, max, |entry| context.push(entry));
+        let mut context = Vec::with_capacity(halo().count());
+        context.extend(halo().map(input));
         context
     }
 }
@@ -970,6 +964,68 @@ fn chunk_bounds(coord: ChunkCoord, size: i32) -> ([i64; 3], [i64; 3]) {
     (min, min.map(|value| value + size))
 }
 
+/// What shader attributes need from the whole source, built once per stream.
+struct SourceShading {
+    states: Vec<builder::StateShading>,
+    water: BlockRule,
+    sky: light::SkyTops,
+}
+
+impl SourceShading {
+    fn new(
+        source: &CompactBlocks,
+        pack: &ResourcePack,
+        config: &MesherConfig,
+        atlas: &TextureAtlas,
+        wet: &[builder::Wet],
+        rules: &dyn ShaderRules,
+    ) -> Result<Self, String> {
+        let palette: Vec<_> = source.palette.iter().zip(wet).collect();
+        let states = crate::parallel::shard_map(
+            &palette,
+            || builder::StateMesher::new(pack, config, atlas, false),
+            |mesher, &(block, wet)| mesher.shading(block, wet, rules),
+        )?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        let cells = &states;
+        let sky = light::SkyTops::collect(source.chunks.iter().flat_map(|(coord, blocks, _)| {
+            blocks
+                .records(source.origin_of(*coord))
+                .map(move |(position, state)| (position, cells[state as usize].light))
+        }));
+        Ok(Self {
+            water: rules.block("minecraft:water", &[("level", "0")]),
+            sky,
+            states,
+        })
+    }
+
+    /// Light around the cells one chunk draws.
+    fn light(
+        &self,
+        source: &CompactBlocks,
+        blocks: &[(BlockPosition, u32)],
+        entities: &[EntityInstance],
+    ) -> light::Light<'_> {
+        let mut min = [i32::MAX; 3];
+        let mut max = [i32::MIN; 3];
+        let cells = blocks.iter().map(|(position, _)| *position);
+        for cell in cells.chain(entities.iter().map(|entity| entity.cell)) {
+            for (axis, value) in [cell.x, cell.y, cell.z].into_iter().enumerate() {
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
+            }
+        }
+        let min = min.map(|value| value.saturating_sub(light::REACH));
+        let max = max.map(|value| value.saturating_add(light::REACH + 1));
+        let near = source
+            .blocks_in(min.map(i64::from), max.map(i64::from))
+            .map(|(position, state)| (position, self.states[state as usize].light));
+        light::Light::new(min, max, near, &self.sky)
+    }
+}
+
 /// Retain compact source data through the final chunk for backward-looking halo
 /// queries. Source, atlas and pack are borrowed, never copied; only the output
 /// being consumed is owned, so no mesh is retained.
@@ -982,17 +1038,22 @@ pub(super) struct ChunkMeshes<'a> {
     atlas_only: Vec<bool>,
     wet: Vec<builder::Wet>,
     font: Option<sign_board::Metrics>,
+    shading: Option<SourceShading>,
 }
 
 impl<'a> ChunkMeshes<'a> {
+    /// With `rules`, every mesh carries shader attributes and samples only the
+    /// shared atlas and font pages, whatever `config` says about greedy meshing.
     pub(super) fn from_source(
         source: &'a CompactBlocks,
         pack: &'a ResourcePackSource,
         config: &MeshConfig,
+        rules: Option<&dyn ShaderRules>,
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<Self, String> {
         current()?;
-        let config = mesher_config(config);
+        let mut config = mesher_config(config);
+        config.greedy_meshing &= rules.is_none();
         let atlas = source.atlas(pack, &config)?;
         let font = sign_board::Metrics::load(pack.pack(), &atlas);
         let atlas_only: Vec<bool> = if config.greedy_meshing {
@@ -1007,7 +1068,10 @@ impl<'a> ChunkMeshes<'a> {
         } else {
             vec![false; source.palette.len()]
         };
-        let wet = source.palette.iter().map(builder::wet).collect();
+        let wet: Vec<_> = source.palette.iter().map(builder::wet).collect();
+        let shading = rules
+            .map(|rules| SourceShading::new(source, pack.pack(), &config, &atlas, &wet, rules))
+            .transpose()?;
         current()?;
         Ok(Self {
             source,
@@ -1018,6 +1082,7 @@ impl<'a> ChunkMeshes<'a> {
             atlas_only,
             wet,
             font,
+            shading,
         })
     }
 
@@ -1031,6 +1096,10 @@ impl<'a> ChunkMeshes<'a> {
 
     pub(super) fn atlas_height(&self) -> u32 {
         self.atlas.height
+    }
+
+    pub(super) fn material_maps(&self) -> atlas::MaterialMaps {
+        atlas::material_maps(self.pack, &self.atlas)
     }
 
     /// Move the shared atlas pixels to the host. Every generated mesh carries
@@ -1060,8 +1129,29 @@ impl<'a> ChunkMeshes<'a> {
         let context = self.source.context(*coord);
         // Unpack once, exactly sized: the mesher consumes absolute positions,
         // and a batch's blocks are a few hundred kilobytes either way.
-        let blocks: Vec<(BlockPosition, u32)> = chunk.records(origin).collect();
-        let mut mesh = builder::mesh(builder::MeshParams {
+        let mut blocks: Vec<(BlockPosition, u32)> = chunk.records(origin).collect();
+        let light = self
+            .shading
+            .as_ref()
+            .map(|shading| shading.light(self.source, &blocks, entities));
+        let mut entities = Cow::Borrowed(entities.as_slice());
+        if let Some(light::Light::Tiles(_)) = light {
+            blocks.sort_by_key(|(position, _)| light::light_tile(*position));
+            entities
+                .to_mut()
+                .sort_by_key(|entity| light::light_tile(entity.cell));
+        }
+        let shading = self
+            .shading
+            .as_ref()
+            .zip(light.as_ref())
+            .map(|(shading, light)| builder::Shading {
+                states: &shading.states,
+                water: shading.water,
+                light,
+            });
+        let caps = self.shading.is_some();
+        let params = builder::MeshParams {
             pack: self.pack,
             config: &self.config,
             shared_atlas: &self.atlas,
@@ -1071,11 +1161,13 @@ impl<'a> ChunkMeshes<'a> {
             wet: &self.wet,
             blocks: &blocks,
             context: &context,
-            entities,
+            entities: &entities,
             bounds,
             alias_missing_refs: false,
             font: self.font.as_ref(),
-        })?;
+            shading: shading.as_ref(),
+        };
+        let mut mesh = builder::mesh(params, caps)?;
         mesh.chunk_coord = self.source.chunk_size.map(|_| *coord);
         Ok(mesh)
     }
@@ -1273,6 +1365,31 @@ pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     input
 }
 
+/// Mesher name prefix of entity inputs.
+const ENTITY_PREFIX: &str = "entity:";
+
+/// Property naming the actual entity when the mesher draws it as another one.
+const ENTITY_ID: &str = "entity_id";
+
+/// The namespaced ID of the entity an input stands for, `None` for blocks.
+fn entity_name(input: &InputBlock) -> Option<Cow<'_, str>> {
+    let drawn = input.name.strip_prefix(ENTITY_PREFIX)?;
+    Some(namespaced(
+        input
+            .properties
+            .get(ENTITY_ID)
+            .map_or(drawn, String::as_str),
+    ))
+}
+
+fn namespaced(name: &str) -> Cow<'_, str> {
+    if name.contains(':') {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("minecraft:{name}"))
+    }
+}
+
 pub(crate) fn entity_to_input_block(entity: &Entity) -> InputBlock {
     let entity_id = entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id);
     let mesher_id = match entity_id {
@@ -1286,7 +1403,10 @@ pub(crate) fn entity_to_input_block(entity: &Entity) -> InputBlock {
         id if id.ends_with("_boat") || id.ends_with("_raft") => "boat",
         id => id,
     };
-    let mut input = InputBlock::new(format!("entity:{mesher_id}"));
+    let mut input = InputBlock::new(format!("{ENTITY_PREFIX}{mesher_id}"));
+    if mesher_id != entity_id {
+        input.properties.insert(ENTITY_ID.into(), entity_id.into());
+    }
     // Item frames store their mount direction as a `Facing` byte, not as a
     // `Rotation` yaw: a floor or ceiling frame keeps yaw 0, so the yaw would
     // report a wall direction. `Rotation` stays the fallback for the frames
