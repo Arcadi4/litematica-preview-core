@@ -247,7 +247,7 @@ mod tests {
         builder::{self, MeshParams, Shading, StateMesher},
         light::{Light, SkyTops},
     };
-    use crate::{CutGroup, CutSide, Liquid, MeshBatch, MeshPart};
+    use crate::{CapRow, CutGroup, CutSide, Liquid, MeshBatch, MeshPart};
 
     const STONE: i32 = 1;
     const GRASS: i32 = 2;
@@ -301,6 +301,10 @@ mod tests {
         slab.to[1] = 8.0;
         let mut wide = cube.clone();
         (wide.from[0], wide.to[0]) = (-16.0, 32.0);
+        let mut holed = cube.clone();
+        for face in holed.faces.values_mut() {
+            face.texture = "block/glass".into();
+        }
         let mut turned = cube;
         for (direction, face) in &mut turned.faces {
             match direction {
@@ -322,6 +326,7 @@ mod tests {
             ("grass_block", tinted),
             ("oak_slab", slab),
             ("wide", wide),
+            ("podzol", holed),
             ("turned", turned),
             ("leaning", leaning),
         ] {
@@ -397,8 +402,13 @@ mod tests {
 
     fn vertices(batch: &MeshBatch, part: &MeshPart) -> Vec<Vertex> {
         assert_eq!(batch.vertex_stride, 44);
+        read(batch, &batch.geometry, part)
+    }
+
+    /// Vertices of `geometry` in the box of `batch`.
+    fn read(batch: &MeshBatch, geometry: &[u8], part: &MeshPart) -> Vec<Vertex> {
         let end = part.vertex_offset + part.vertex_count as usize * 44;
-        batch.geometry[part.vertex_offset..end]
+        geometry[part.vertex_offset..end]
             .as_chunks::<44>()
             .0
             .iter()
@@ -475,6 +485,158 @@ mod tests {
         assert_eq!((counts[&STONE], counts[&GRASS]), (20, 20));
         assert_eq!(counts[&WIDE], 24);
         assert!(counts.contains_key(&-1));
+    }
+
+    /// Alpha mode, height, rounded corners, normal and ID of every quad that lies in a
+    /// horizontal plane.
+    fn flat_quads<'a>(
+        vertices: impl Iterator<Item = (u32, Vec<Vertex>)> + 'a,
+    ) -> impl Iterator<Item = (u32, i32, Vec<[i32; 5]>, i32, i32)> + 'a {
+        vertices.flat_map(|(alpha_mode, vertices)| {
+            let quads = vertices.as_chunks::<4>().0.iter();
+            quads
+                .filter(|quad| quad[0].normal[1].abs() > 0.99)
+                .map(|quad| {
+                    let mut corners: Vec<_> = quad
+                        .iter()
+                        .map(|vertex| {
+                            let [x, y, z] = vertex.position;
+                            let [u, v] = vertex.uv;
+                            [x * 64.0, y * 64.0, z * 64.0, u * 4096.0, v * 4096.0]
+                                .map(|value| value.round() as i32)
+                        })
+                        .collect();
+                    corners.sort_unstable();
+                    let [vertex, ..] = quad;
+                    let height = corners[0][1];
+                    (
+                        alpha_mode,
+                        height,
+                        corners,
+                        vertex.normal[1] as i32,
+                        vertex.id,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn a_cut_exposes_the_faces_of_a_build_without_the_hidden_layers() {
+        let mut blocks = Vec::new();
+        for (x, name) in ["stone", "grass_block", "glass", "oak_slab", "turned"]
+            .into_iter()
+            .enumerate()
+        {
+            for y in 0..4 {
+                let state = BlockState::new(format!("minecraft:{name}"));
+                blocks.push((x as i32 * 2, y, 0, state));
+                blocks.push((x as i32 * 2 + 1, y, 0, BlockState::new("minecraft:stone")));
+            }
+        }
+        let quads = |batch: &MeshBatch| -> Vec<_> {
+            let parts = batch.parts.iter();
+            flat_quads(parts.map(|part| (part.alpha_mode, vertices(batch, part)))).collect()
+        };
+        let rules = Rules(None);
+        let whole = batch(build(&blocks), Some(&rules));
+        let caps = whole.shaded_caps.as_ref().unwrap();
+        for (low, high) in [(0, 0), (0, 1), (1, 2), (2, 3), (3, 3)] {
+            let kept: Vec<_> = blocks
+                .iter()
+                .filter(|(_, y, _, _)| (low..=high).contains(y))
+                .cloned()
+                .collect();
+            let mut expected = quads(&batch(build(&kept), Some(&rules)));
+            let exposed = caps.expose(low, high);
+            let mut cut: Vec<_> = flat_quads(exposed.parts.iter().map(|part| {
+                assert!(part.cap && part.texture_index == 0);
+                (part.alpha_mode, read(&whole, &exposed.geometry, part))
+            }))
+            .chain(
+                quads(&whole)
+                    .into_iter()
+                    .filter(|(_, height, _, normal, _)| {
+                        (low * 64 - 32..high * 64 + 32).contains(&(height - normal))
+                    }),
+            )
+            .collect();
+            expected.sort_unstable();
+            cut.sort_unstable();
+            assert_eq!(cut, expected, "layers {low} to {high}");
+        }
+    }
+
+    #[test]
+    fn solid_blocks_hide_faces_whatever_their_textures_are() {
+        let batch = batch(
+            build(&[
+                (0, 0, 0, BlockState::new("minecraft:stone")),
+                (0, 1, 0, BlockState::new("minecraft:podzol")),
+                (4, 0, 0, BlockState::new("minecraft:stone")),
+                (4, 1, 0, BlockState::new("minecraft:glass")),
+            ]),
+            Some(&Rules(None)),
+        );
+        let tops = |vertices: Vec<Vertex>| -> Vec<_> {
+            let top = |vertex: &&Vertex| vertex.id == STONE && vertex.normal[1] > 0.9;
+            let vertices = vertices.iter().filter(top);
+            vertices
+                .map(|vertex| (vertex.centre[0].round() as i32, vertex.light[1]))
+                .collect()
+        };
+        assert_eq!(tops(all_vertices(&batch)), [(4, 255); 4]);
+        let exposed = batch.shaded_caps.as_ref().unwrap().expose(0, 0);
+        let parts = exposed.parts.iter();
+        let exposed = parts.flat_map(|part| read(&batch, &exposed.geometry, part));
+        assert_eq!(tops(exposed.collect()), [(0, 255); 4]);
+    }
+
+    #[test]
+    fn a_cut_shows_what_solid_blocks_enclose() {
+        let enclosed = |name: &str| {
+            let mut blocks = vec![(1, 1, 1, BlockState::new(format!("minecraft:{name}")))];
+            for (x, y, z) in [
+                (0, 1, 1),
+                (2, 1, 1),
+                (1, 0, 1),
+                (1, 2, 1),
+                (1, 1, 0),
+                (1, 1, 2),
+            ] {
+                blocks.push((x, y, z, BlockState::new("minecraft:stone")));
+            }
+            batch(build(&blocks), Some(&Rules(None)))
+        };
+        let ids = |batch: &MeshBatch| -> Vec<_> {
+            all_vertices(batch).iter().map(|vertex| vertex.id).collect()
+        };
+        assert!(ids(&enclosed("chest")).contains(&CHEST));
+        assert!(!ids(&enclosed("grass_block")).contains(&GRASS));
+
+        let batch = enclosed("water");
+        let exposed = batch.shaded_caps.as_ref().unwrap().expose(1, 1);
+        let [water] = exposed.parts.as_slice() else {
+            panic!("{} parts", exposed.parts.len());
+        };
+        assert_eq!((water.alpha_mode, water.liquid), (2, Some(Liquid::Water)));
+        let tops: Vec<_> = batch.shaded_caps.as_ref().unwrap().tops().collect();
+        let row = |y, liquid| CapRow {
+            x: 1,
+            y,
+            z: 1,
+            length: 1,
+            alpha_mode: 2,
+            liquid,
+        };
+        assert_eq!(tops, [row(1, Some(Liquid::Water))]);
+        let water = read(&batch, &exposed.geometry, water);
+        assert_eq!(water.len(), 8);
+        for vertex in water {
+            assert!(near(vertex.centre, [1.0; 3], 0.02));
+            assert_eq!((vertex.id, vertex.light), (WATER, [0, 255]));
+            assert!((vertex.position[1] - 1.0 - vertex.normal[1] / 2.0).abs() < 0.01);
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub struct RegionSessionOptions {
     pub preview: PreviewOptions,
     pub limits: DecodeLimits,
     /// Include hidden top faces for ceiling cuts in [`RegionSession::open_columns`].
-    /// Ignored when `rules` are set.
+    /// Batches with `rules` have [`MeshBatch::shaded_caps`] instead of `caps`.
     pub caps: bool,
     /// Mesh for a shader pack. Every batch then has
     /// [`SHADER_VERTEX_STRIDE`](crate::SHADER_VERTEX_STRIDE) vertices and
@@ -161,7 +161,7 @@ impl<'a> RegionSession<'a> {
             config,
             chunk_size,
             independent_columns: false,
-            caps: options.caps && options.rules.is_none(),
+            caps: options.caps,
             thread_count: usize::from(options.preview.thread_count.unwrap_or(1)),
             loaded: HashMap::new(),
             column_lru: VecDeque::new(),
@@ -386,7 +386,11 @@ impl<'a> RegionSession<'a> {
         let entry = MeshEntry {
             bytes: batch.geometry.len()
                 + std::mem::size_of_val(batch.parts.as_slice())
-                + std::mem::size_of_val(batch.caps.as_slice()),
+                + std::mem::size_of_val(batch.caps.as_slice())
+                + batch
+                    .shaded_caps
+                    .as_ref()
+                    .map_or(0, |caps| caps.byte_length()),
             triangles: batch.info.triangle_count,
             parts: batch.info.part_count,
             block_count: blocks.len() as i64,
@@ -2173,7 +2177,7 @@ mod tests {
     }
 
     #[test]
-    fn shader_rules_replace_greedy_parts_and_caps_but_keep_cut_tags() {
+    fn shader_rules_replace_greedy_parts_but_keep_cut_tags() {
         let pack = crate::meshing::tests::test_pack();
         let blocks = [
             ([4, 0, 4], "minecraft:stone"),
@@ -2205,6 +2209,19 @@ mod tests {
                 && part.cut_group == CutGroup::Glass
                 && part.alpha_mode == 2
         }));
+        assert!(far.shaded_caps.is_none());
+        let caps = near.shaded_caps.as_ref().unwrap();
+        let exposed = |low, high| -> Vec<_> {
+            let parts = caps.expose(low, high).parts;
+            parts
+                .iter()
+                .map(|part| (part.index_count, part.min[1]))
+                .collect()
+        };
+        // The stone at y = 0 lies under the one at y = 1.
+        assert_eq!(exposed(0, 0), [(6, 0.5)]);
+        assert_eq!(exposed(1, 1), [(6, 0.5)]);
+        assert!(exposed(0, 1).is_empty());
     }
 
     #[test]
@@ -2273,7 +2290,9 @@ mod tests {
         let column = (0, 0, 0);
         let idle = session.resident_bytes();
         let [first] = request(&mut session, [column]);
-        let bytes = entry_bytes(first.geometry.len(), first.parts.len());
+        // The torch hides its own underside.
+        let caps = first.shaded_caps.as_ref().unwrap().byte_length();
+        let bytes = entry_bytes(first.geometry.len(), first.parts.len()) + caps;
         assert_eq!(session.geometry_bytes(column), bytes);
         let resident = session.resident_bytes();
         session.release(&[column]);

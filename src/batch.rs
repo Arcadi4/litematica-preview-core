@@ -1,12 +1,14 @@
 //! Renderer-neutral, independently owned upload batches.
 use std::collections::{HashMap, hash_map::Entry};
 use std::ops::Range;
+use std::sync::Arc;
 
 use nucleation::meshing::MeshLayer;
 use schematic_mesher::mesh_output::GreedyMaterialOutput;
 use schematic_mesher::resource_pack::TextureData;
 use schematic_mesher::{BoundingBox, ResourcePack, TextureAtlas};
 
+use crate::shaded_caps::ShadedCaps;
 use crate::shading::{Attributes, PartClass, SHADER_VERTEX_STRIDE};
 use crate::{PreviewInfo, meshing::font};
 
@@ -116,6 +118,8 @@ pub struct MeshBatch {
     /// Sorted by part and layer. All cap parts follow the ordinary geometry in storage; see
     /// [`Self::draws`] for the order to draw them in.
     pub caps: Vec<CapRange>,
+    /// Stands in for `caps` in a batch with shader attributes.
+    pub shaded_caps: Option<Arc<ShadedCaps>>,
     pub textures: Vec<Texture>,
     pub origin: [f32; 3],
     pub extent: [f32; 3],
@@ -238,6 +242,7 @@ pub(crate) struct PreparedMesh {
     /// The parts of a mesh with shader attributes, in drawing order. Every
     /// layer above stays empty then.
     pub(crate) shaded: Option<Vec<ShadedPart>>,
+    pub(crate) shaded_caps: Option<ShadedCaps>,
 }
 
 #[cfg(test)]
@@ -258,6 +263,7 @@ impl From<nucleation::meshing::MeshOutput> for PreparedMesh {
             bounds: output.bounds,
             chunk_coord: output.chunk_coord,
             shaded: None,
+            shaded_caps: None,
         }
     }
 }
@@ -275,6 +281,7 @@ impl PreparedMesh {
             bounds,
             chunk_coord: None,
             shaded: None,
+            shaded_caps: None,
         }
     }
 
@@ -317,7 +324,7 @@ impl PreparedMesh {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.caps.is_empty() && self.layers().next().is_none()
+        self.caps.is_empty() && self.shaded_caps.is_none() && self.layers().next().is_none()
     }
 }
 
@@ -401,6 +408,9 @@ impl BatchPacker {
         for cap in &mesh.caps {
             stats.add_layer(&cap.layer)?;
         }
+        if let Some(caps) = &mesh.shaded_caps {
+            stats.add_box(caps.bounds());
+        }
         let (min, max) = stats.bounds();
         let extent: [f32; 3] = std::array::from_fn(|axis| max[axis] - min[axis]);
         if extent.iter().any(|value| !value.is_finite()) {
@@ -432,6 +442,7 @@ impl BatchPacker {
             vertex_stride: vertex_stride as u32,
             parts: Vec::with_capacity(stats.part_count),
             caps: Vec::new(),
+            shaded_caps: mesh.shaded_caps.map(|caps| caps.within(min, extent)),
             textures: Vec::new(),
             origin: min,
             extent,
@@ -450,7 +461,7 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if stats.part_count != 0
+        if (stats.part_count != 0 || batch.shaded_caps.is_some())
             && let Some(atlas) = &mut self.atlas
             && !atlas.pixels.is_empty()
         {
@@ -673,9 +684,16 @@ impl PackStats {
         Ok(())
     }
 
+    fn add_box(&mut self, (min, max): ([f32; 3], [f32; 3])) {
+        for axis in 0..3 {
+            self.min[axis] = self.min[axis].min(min[axis]);
+            self.max[axis] = self.max[axis].max(max[axis]);
+        }
+    }
+
     /// Geometry bounds, or the origin when nothing was added.
     fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        if self.part_count == 0 {
+        if self.min[0] > self.max[0] {
             ([0.0; 3], [0.0; 3])
         } else {
             (self.min, self.max)
@@ -693,6 +711,67 @@ fn index_size(layer: &MeshLayer) -> usize {
     } else {
         4
     }
+}
+
+/// The UNORM16 positions of the box around a batch.
+pub(crate) struct Quantizer {
+    origin: [f32; 3],
+    extent: [f32; 3],
+    scale: [f32; 3],
+}
+
+impl Quantizer {
+    pub(crate) fn new(origin: [f32; 3], extent: [f32; 3]) -> Self {
+        Self {
+            origin,
+            extent,
+            scale: extent.map(|extent| if extent > 0.0 { 1.0 / extent } else { 0.0 }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encode(&self, axis: usize, position: f32) -> [u8; 2] {
+        let delta = position - self.origin[axis];
+        let scale = self.scale[axis];
+        let normalized = if scale.is_finite() {
+            delta * scale
+        } else {
+            delta / self.extent[axis]
+        };
+        ((normalized.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes()
+    }
+}
+
+/// Appends what follows the position of a vertex.
+pub(crate) fn write_surface(
+    layer: &MeshLayer,
+    attributes: Option<&Attributes>,
+    vertex: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
+    for uv in layer.uvs[vertex] {
+        if !uv.is_finite() {
+            return Err(INVALID.into());
+        }
+        bytes.extend_from_slice(&uv.to_le_bytes());
+    }
+    for normal in layer.normals[vertex] {
+        if !normal.is_finite() {
+            return Err(INVALID.into());
+        }
+        bytes.push((normal.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
+    }
+    bytes.push(0);
+    for color in layer.colors[vertex] {
+        if !color.is_finite() {
+            return Err(INVALID.into());
+        }
+        bytes.push((color.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    if let Some(attributes) = attributes {
+        attributes.write(vertex, bytes);
+    }
+    Ok(())
 }
 
 fn append_layer(
@@ -735,25 +814,16 @@ fn append_layer(
     let vertex_offset = batch.geometry.len();
     let mut min = layer.positions.first().copied().unwrap_or_default();
     let mut max = min;
-    let scale: [f32; 3] = batch
-        .extent
-        .map(|extent| if extent > 0.0 { 1.0 / extent } else { 0.0 });
+    let quantizer = Quantizer::new(batch.origin, batch.extent);
     for i in 0..layer.positions.len() {
         for (axis, position) in layer.positions[i].iter().enumerate() {
             min[axis] = min[axis].min(*position);
             max[axis] = max[axis].max(*position);
         }
         if batch.vertex_stride != WIDE_VERTEX_STRIDE as u32 {
-            for (axis, scale) in scale.iter().enumerate() {
-                let delta = layer.positions[i][axis] - batch.origin[axis];
-                let normalized = if scale.is_finite() {
-                    delta * scale
-                } else {
-                    delta / batch.extent[axis]
-                };
-                batch.geometry.extend_from_slice(
-                    &((normalized.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes(),
-                );
+            for (axis, position) in layer.positions[i].into_iter().enumerate() {
+                let encoded = quantizer.encode(axis, position);
+                batch.geometry.extend_from_slice(&encoded);
             }
             batch.geometry.extend_from_slice(&0u16.to_le_bytes());
         } else {
@@ -761,32 +831,7 @@ fn append_layer(
                 batch.geometry.extend_from_slice(&position.to_le_bytes());
             }
         }
-        for uv in layer.uvs[i] {
-            if !uv.is_finite() {
-                return Err(INVALID.into());
-            }
-            batch.geometry.extend_from_slice(&uv.to_le_bytes());
-        }
-        for normal in layer.normals[i] {
-            if !normal.is_finite() {
-                return Err(INVALID.into());
-            }
-            batch
-                .geometry
-                .push((normal.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
-        }
-        batch.geometry.push(0);
-        for color in layer.colors[i] {
-            if !color.is_finite() {
-                return Err(INVALID.into());
-            }
-            batch
-                .geometry
-                .push((color.clamp(0.0, 1.0) * 255.0).round() as u8);
-        }
-        if let Some(attributes) = &attributes {
-            attributes.write(i, &mut batch.geometry);
-        }
+        write_surface(&layer, attributes.as_ref(), i, &mut batch.geometry)?;
     }
     let index_offset = batch.geometry.len();
     let index_size = index_size(&layer);

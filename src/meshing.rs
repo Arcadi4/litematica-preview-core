@@ -1150,7 +1150,8 @@ impl<'a> ChunkMeshes<'a> {
                 water: shading.water,
                 light,
             });
-        let mut mesh = builder::mesh(builder::MeshParams {
+        let caps = self.shading.is_some();
+        let params = builder::MeshParams {
             pack: self.pack,
             config: &self.config,
             shared_atlas: &self.atlas,
@@ -1165,7 +1166,8 @@ impl<'a> ChunkMeshes<'a> {
             alias_missing_refs: false,
             font: self.font.as_ref(),
             shading: shading.as_ref(),
-        })?;
+        };
+        let mut mesh = builder::mesh(params, caps)?;
         mesh.chunk_coord = self.source.chunk_size.map(|_| *coord);
         Ok(mesh)
     }

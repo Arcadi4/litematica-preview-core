@@ -14,6 +14,7 @@ mod decode;
 mod meshing;
 mod parallel;
 mod regions;
+mod shaded_caps;
 mod shading;
 mod sign_text;
 mod stream;
@@ -22,6 +23,7 @@ pub use batch::{CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Textur
 pub use decode::{DecodeFailure, decode};
 pub use meshing::atlas::MaterialMaps;
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
+pub use shaded_caps::{CapRow, ExposedCaps, ShadedCaps};
 pub use shading::{BlockRule, PartClass, RenderLayer, SHADER_VERTEX_STRIDE, ShaderRules};
 pub use stream::MeshStream;
 

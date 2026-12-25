@@ -53,9 +53,17 @@ There is no Node.js tooling; every task is a cargo command.
   `vertex_stride`; origin/extent always describe actual geometry, even when
   the float layout needs an identity shader transform.
 - Shader rules (`MeshStream::with_rules`, `RegionSessionOptions::rules`) switch
-  every batch to 44-byte vertices without greedy textures or caps; only font
+  every batch to 44-byte vertices without greedy textures; only font
   pages join atlas zero. Rules are asked per palette state, never per block.
   Output without rules must stay byte-identical.
+- Faces that sample the atlas cannot merge, so `src/shaded_caps.rs` keeps the
+  hidden tops and bottoms of a shaded batch as rows of blocks and writes only
+  the layers a cut exposes. Never emit all of them as geometry: they would
+  more than double a batch of shallow terrain, and grow with its depth.
+- A shaded face against a full block that occludes in the game's registry is
+  hidden even when that block's textures have holes, as on grass blocks. The
+  mesher's culler keeps such faces, which without a pack only a cut can show.
+  Here they would be black, because no light reaches them.
 - Shader light is flooded from source blocks per mesh chunk. Never read saved
   `BlockLight`/`SkyLight`: schematics have none, and streams and sessions must
   agree. Each grid reaches `light::REACH` cells past the drawn ones, so

@@ -40,6 +40,8 @@ pub(crate) struct LightCell {
     /// one bit per [`Direction`] in declaration order. Blocks of opacity 15 stop
     /// light on their own and leave this 0.
     pub faces: u8,
+    /// Whether the game draws no face against it, whatever its textures are.
+    pub occludes: bool,
 }
 
 pub(crate) fn light_cell(block: &InputBlock) -> LightCell {
@@ -47,7 +49,13 @@ pub(crate) fn light_cell(block: &InputBlock) -> LightCell {
         emission: emission(block),
         opacity: opacity(block),
         faces: faces(block),
+        occludes: occludes(block),
     }
+}
+
+fn occludes(block: &InputBlock) -> bool {
+    physics::lookup(&block.name, |key| property(block, key))
+        .is_some_and(|facts| facts.full_cube() && facts.can_occlude())
 }
 
 const fn face(side: Direction) -> u8 {
@@ -114,8 +122,7 @@ fn emission(block: &InputBlock) -> u8 {
 fn opacity(block: &InputBlock) -> u8 {
     let id = block.block_id();
     let facts = physics::lookup(&block.name, |key| property(block, key));
-    let solid = facts.is_some_and(|facts| facts.full_cube() && facts.can_occlude());
-    let dry = if solid || id == "tinted_glass" {
+    let dry = if occludes(block) || id == "tinted_glass" {
         FULL
     } else {
         // `block_opacity` reports every block it does not know as solid.
@@ -258,7 +265,8 @@ impl SkyTops {
 const BLOCK: u32 = 4;
 const SKY: u32 = 0;
 
-/// A [`LightCell`] packed as emission, opacity and faces, from the low bits up.
+/// A [`LightCell`] packed as emission, opacity, faces and whether it occludes, from the low
+/// bits up.
 #[derive(Clone, Copy)]
 struct Matter(u16);
 
@@ -267,7 +275,16 @@ impl Matter {
     const SOLID: Self = Self((FULL as u16) << 4);
 
     fn new(cell: LightCell) -> Self {
-        Self(u16::from(cell.faces) << 8 | u16::from(cell.opacity) << 4 | u16::from(cell.emission))
+        Self(
+            u16::from(cell.occludes) << 14
+                | u16::from(cell.faces) << 8
+                | u16::from(cell.opacity) << 4
+                | u16::from(cell.emission),
+        )
+    }
+
+    fn occludes(self) -> bool {
+        self.0 >> 14 != 0
     }
 
     fn emission(self) -> u8 {
@@ -284,7 +301,7 @@ impl Matter {
 
     /// Whether a full face separates this cell from `next`, its neighbour on `side`.
     fn sealed_from(self, next: Self, side: Direction) -> bool {
-        let faces = |matter: Self| (matter.0 >> 8) as u8;
+        let faces = |matter: Self| (matter.0 >> 8) as u8 & 0x3f;
         faces(self) & face(side) != 0 || faces(next) & face(side.opposite()) != 0
     }
 }
@@ -572,7 +589,16 @@ impl<'a> Light<'a> {
     ) -> [f32; 2] {
         match self {
             Self::Grid(grid) => grid.vertex(block, position, normal),
-            Self::Tiles(tiles) => tiles.vertex(block, position, normal),
+            Self::Tiles(tiles) => tiles.read(block, |grid| grid.vertex(block, position, normal)),
+        }
+    }
+
+    /// Whether the neighbour of `block` on `side` hides the face between them.
+    pub(crate) fn is_occluded(&self, block: BlockPosition, side: Direction) -> bool {
+        let next = block.neighbor(side);
+        match self {
+            Self::Grid(grid) => grid.matter(next).occludes(),
+            Self::Tiles(tiles) => tiles.read(block, |grid| grid.matter(next).occludes()),
         }
     }
 }
@@ -586,8 +612,8 @@ pub(crate) fn light_tile(cell: BlockPosition) -> [i32; 3] {
 }
 
 /// Light of a volume too large for one grid. It floods a tile with its [`REACH`]
-/// margin when a vertex needs it and keeps only the last one, so read the
-/// vertices in the order of [`light_tile`].
+/// margin when a block needs it and keeps only the last one, so read the
+/// blocks in the order of [`light_tile`].
 pub(crate) struct LightTiles<'a> {
     min: [i32; 3],
     max: [i32; 3],
@@ -624,14 +650,15 @@ impl<'a> LightTiles<'a> {
         }
     }
 
-    fn vertex(&self, block: BlockPosition, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    /// Reads the grid around `block`.
+    fn read<T>(&self, block: BlockPosition, read: impl FnOnce(&LightGrid) -> T) -> T {
         let tile = light_tile(block);
         let mut lit = self.lit.borrow_mut();
         if lit.as_ref().is_some_and(|(last, _)| *last != tile) {
             *lit = None;
         }
         let (_, grid) = lit.get_or_insert_with(|| (tile, self.flood(tile)));
-        grid.vertex(block, position, normal)
+        read(grid)
     }
 
     fn flood(&self, tile: [i32; 3]) -> LightGrid {
@@ -711,6 +738,7 @@ mod tests {
             emission,
             opacity,
             faces,
+            occludes: false,
         }
     }
 
@@ -928,7 +956,7 @@ mod tests {
                     cell.z as f32 + if z == 0 { 0.5 } else { normal[2] / 2.0 },
                 ];
                 assert_eq!(
-                    tiles.vertex(cell, position, normal),
+                    tiles.read(cell, |grid| grid.vertex(cell, position, normal)),
                     grid.vertex(cell, position, normal),
                     "{side:?} of {cell:?}"
                 );

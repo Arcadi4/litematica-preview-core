@@ -24,7 +24,9 @@ use super::EntityInstance;
 use super::light::{Light, LightCell, light_cell};
 use crate::batch::{
     CapLayer, CutGroup, CutSide, Liquid, PreparedMesh, ShadedPart, TaggedLayer, TextureKey,
+    write_surface,
 };
+use crate::shaded_caps::{CapCollector, SURFACE_STRIDE, ShadedCaps, ShadedFace};
 use crate::shading::{
     BlockRule, PartClass, QuadSource, RenderLayer, ShaderLayer, ShaderRules, Surface, plane_normal,
 };
@@ -138,13 +140,13 @@ pub(crate) struct MeshParams<'a> {
     pub(crate) alias_missing_refs: bool,
     /// ASCII advances measured once for the shared atlas.
     pub(crate) font: Option<&'a super::sign_board::Metrics>,
-    /// Emits shader attributes. Such a mesh has neither greedy textures nor
-    /// caps, and samples the shared atlas for everything but font pages.
+    /// Emits shader attributes. Such a mesh has no greedy textures and samples
+    /// the shared atlas for everything but font pages.
     pub(crate) shading: Option<&'a Shading<'a>>,
 }
 
-pub(crate) fn mesh(params: MeshParams<'_>) -> Result<PreparedMesh, String> {
-    build(params, false, false)
+pub(crate) fn mesh(params: MeshParams<'_>, caps: bool) -> Result<PreparedMesh, String> {
+    build(params, false, caps)
 }
 
 pub(crate) fn mesh_columns(params: MeshParams<'_>, caps: bool) -> Result<PreparedMesh, String> {
@@ -228,6 +230,8 @@ fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<Prepar
             liquids: &liquids,
             positioned: None,
             parts: BTreeMap::new(),
+            caps: CapCollector::default(),
+            cap_models: vec![Default::default(); if caps { palette.len() } else { 0 }],
         };
         let inner = cuts.as_ref().map_or(Faces::All, Faces::Inner);
         for fluids in [true, false] {
@@ -247,6 +251,7 @@ fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<Prepar
         for (position, state) in boards {
             shaded.board(position, state, font);
         }
+        let shaded_caps = std::mem::take(&mut shaded.caps).finish();
         // Only caps read regions back, and a shaded mesh has none.
         let atlas = TextureAtlas {
             width: shared_atlas.width,
@@ -256,6 +261,7 @@ fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<Prepar
         };
         return Ok(PreparedMesh {
             shaded: Some(shaded.finish()),
+            shaded_caps,
             ..PreparedMesh::new(atlas, bounds)
         });
     }
@@ -1634,6 +1640,8 @@ pub(crate) struct StateShading {
     /// `None` when texture keys include the position, which leaves every block
     /// with quads of its own.
     quads: Option<Vec<StateQuad>>,
+    /// Whether opaque neighbours on all sides hide every quad.
+    enclosable: bool,
 }
 
 /// A quad with its shader attributes, light aside.
@@ -1791,6 +1799,9 @@ impl<'a> StateMesher<'a> {
         Ok(StateShading {
             light: light_cell(block),
             rule,
+            enclosable: quads
+                .as_ref()
+                .is_some_and(|quads| quads.iter().all(|quad| quad.cull.is_some())),
             quads,
         })
     }
@@ -1935,6 +1946,45 @@ impl PartKey {
     }
 }
 
+/// Encodes a quad drawn around the origin as a cap under the open sky.
+fn cap_face(
+    quad: &ShadedQuad,
+    alpha_mode: u32,
+    liquid: Option<Liquid>,
+    source: &QuadSource,
+) -> Result<ShadedFace, String> {
+    let mut layer = ShaderLayer::default();
+    quad.quad.push(&mut layer.mesh, &quad.pattern);
+    let positions = &quad.quad.positions;
+    let light = [f32::from(source.emission) / 15.0, 1.0, 1.0];
+    layer
+        .attributes
+        .push_quad(positions, [light; 4], source, &quad.surface);
+    // Walk around the quad from one end of the diagonal its triangles share.
+    let [a, b, c, second @ ..] = quad.pattern.map(|corner| corner as usize);
+    let [a, b, c] = if !second.contains(&b) {
+        [a, b, c]
+    } else if !second.contains(&a) {
+        [c, a, b]
+    } else {
+        [b, c, a]
+    };
+    let corners = [a, b, c, 6 - a - b - c];
+    let mut surfaces = [[0; SURFACE_STRIDE]; 4];
+    let mut bytes = Vec::with_capacity(SURFACE_STRIDE);
+    for (surface, corner) in surfaces.iter_mut().zip(corners) {
+        bytes.clear();
+        write_surface(&layer.mesh, Some(&layer.attributes), corner, &mut bytes)?;
+        surface.copy_from_slice(&bytes);
+    }
+    Ok(ShadedFace {
+        alpha_mode,
+        liquid,
+        corners: corners.map(|corner| positions[corner]),
+        surfaces,
+    })
+}
+
 /// Which quads of a run to keep in a mesh with column cuts.
 #[derive(Clone, Copy)]
 enum Faces<'a> {
@@ -1953,6 +2003,10 @@ struct ShadedBuild<'a> {
     /// Draws the states whose quads depend on their position.
     positioned: Option<StateMesher<'a>>,
     parts: BTreeMap<PartKey, ShaderLayer>,
+    caps: CapCollector,
+    /// The cap models of each state, first by whether they are of its fluid, then by a bit for
+    /// the top and one for the bottom.
+    cap_models: Vec<[[Option<u32>; 4]; 2]>,
 }
 
 impl ShadedBuild<'_> {
@@ -1974,8 +2028,24 @@ impl ShadedBuild<'_> {
             } else {
                 matches!(passes.wet[state], Wet::Fluid)
             };
-            if absent
-                || (passes.config.cull_occluded_blocks
+            if absent {
+                continue;
+            }
+            if passes.caps
+                && let Some(culler) = culler
+                && !matches!(faces, Faces::Cut(_))
+            {
+                if fluids {
+                    self.cap_fluid(state, position, culler)?;
+                } else {
+                    self.cap_block(state, position, culler)?;
+                }
+            }
+            // A cut can expose blocks that others enclose. Caps stand in for
+            // fluids and for the quads their neighbours hide.
+            let enclosable = fluids || !passes.caps || self.shading.states[state].enclosable;
+            if enclosable
+                && (passes.config.cull_occluded_blocks
                     && culler.is_some_and(|culler| culler.is_fully_occluded(position)))
             {
                 continue;
@@ -2027,8 +2097,12 @@ impl ShadedBuild<'_> {
             }
         };
         for model in quads {
+            // Faces on a cut stay for as long as the column beyond it is absent.
             if let (Some(direction), Some(culler)) = (model.cull, culler)
-                && culler.should_cull(cell, direction)
+                && match faces {
+                    Faces::Cut(_) => culler.should_cull(cell, direction),
+                    Faces::All | Faces::Inner(_) => self.hides(culler, cell, direction),
+                }
             {
                 continue;
             }
@@ -2228,6 +2302,140 @@ impl ShadedBuild<'_> {
         layer
             .attributes
             .push_quad(positions, light, source, &quad.surface);
+    }
+
+    /// Whether nothing shows on `side` of a block but through a cut.
+    fn hides(&self, culler: &FaceCuller<'_>, cell: BlockPosition, side: Direction) -> bool {
+        // The culler lets textures with holes show what is behind them, even on grass blocks.
+        culler.should_cull(cell, side) || self.shading.light.is_occluded(cell, side)
+    }
+
+    /// Records the top and bottom of a dry block that `culler` hides.
+    fn cap_block(
+        &mut self,
+        state: usize,
+        cell: BlockPosition,
+        culler: &FaceCuller<'_>,
+    ) -> Result<(), String> {
+        let above = self.hides(culler, cell, Direction::Up);
+        let below = self.hides(culler, cell, Direction::Down);
+        self.cap(state, cell, false, [above, below], |build| {
+            Ok([
+                build.dry_caps(state, above, Direction::Up)?,
+                build.dry_caps(state, below, Direction::Down)?,
+            ])
+        })
+    }
+
+    /// Records the top and bottom of a fluid block inside its fluid or enclosed by others.
+    fn cap_fluid(
+        &mut self,
+        state: usize,
+        cell: BlockPosition,
+        culler: &FaceCuller<'_>,
+    ) -> Result<(), String> {
+        let passes = self.passes;
+        let Some(fluid) = liquid::FluidState::from_block(passes.block(true, state)) else {
+            return Ok(());
+        };
+        let fluid = fluid.fluid_type;
+        let same = |side| {
+            self.liquids.get(&cell.neighbor(side)).is_some_and(|other| {
+                let lava = other.block_id() == "lava";
+                lava == (fluid == liquid::FluidType::Lava)
+            })
+        };
+        let enclosed = passes.config.cull_occluded_blocks && culler.is_fully_occluded(cell);
+        let above = enclosed || same(Direction::Up);
+        let below =
+            same(Direction::Down) || culler.is_fully_opaque_at(cell.neighbor(Direction::Down));
+        self.cap(state, cell, true, [above, below], |build| {
+            Ok([
+                build.fluid_caps(state, above, fluid, 0.5)?,
+                build.fluid_caps(state, below, fluid, -0.5)?,
+            ])
+        })
+    }
+
+    fn cap(
+        &mut self,
+        state: usize,
+        cell: BlockPosition,
+        fluid: bool,
+        [above, below]: [bool; 2],
+        faces: impl FnOnce(&Self) -> Result<[Vec<ShadedFace>; 2], String>,
+    ) -> Result<(), String> {
+        if !above && !below {
+            return Ok(());
+        }
+        let sides = usize::from(above) | usize::from(below) << 1;
+        let model = match self.cap_models[state][usize::from(fluid)][sides] {
+            Some(model) => model,
+            None => {
+                let [tops, bottoms] = faces(self)?;
+                let model = self.caps.model(tops, bottoms);
+                self.cap_models[state][usize::from(fluid)][sides] = Some(model);
+                model
+            }
+        };
+        self.caps.block(cell, model, fluid);
+        Ok(())
+    }
+
+    fn dry_caps(
+        &self,
+        state: usize,
+        hidden: bool,
+        side: Direction,
+    ) -> Result<Vec<ShadedFace>, String> {
+        let source = self.source(state, BlockPosition::new(0, 0, 0));
+        self.shading.states[state]
+            .quads
+            .iter()
+            .flatten()
+            .filter(|quad| hidden && quad.cull == Some(side))
+            .map(|quad| cap_face(&quad.quad, quad.alpha_mode, None, &source))
+            .collect()
+    }
+
+    /// The still surface that fills a fluid block at `height` over its middle.
+    fn fluid_caps(
+        &self,
+        state: usize,
+        hidden: bool,
+        fluid: liquid::FluidType,
+        height: f32,
+    ) -> Result<Vec<ShadedFace>, String> {
+        if !hidden {
+            return Ok(Vec::new());
+        }
+        let (key, source) = self.fluid_part(state, BlockPosition::new(0, 0, 0), fluid);
+        let atlas = self.passes.shared_atlas;
+        let region = atlas
+            .get_region(match fluid {
+                liquid::FluidType::Water => "block/water_still",
+                liquid::FluidType::Lava => "block/lava_still",
+            })
+            .or_else(|| super::atlas::missing_region(atlas));
+        let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let quad = Quad {
+            positions: corners.map(|[x, z]| [x - 0.5, height, z - 0.5]),
+            normals: [[0.0, height.signum(), 0.0]; 4],
+            uvs: corners.map(|[u, v]| region.map_or([u, v], |region| region.transform_uv(u, v))),
+            colors: [self.passes.fluid_color(fluid); 4],
+        };
+        let pattern = if height > 0.0 {
+            FLUID_PATTERN
+        } else {
+            [0, 1, 2, 0, 2, 3]
+        };
+        let quad = ShadedQuad::open(quad, pattern);
+        Ok(vec![cap_face(
+            &quad,
+            key.alpha_mode,
+            key.liquid.0,
+            &source,
+        )?])
     }
 
     fn finish(self) -> Vec<ShadedPart> {

@@ -30,7 +30,7 @@ pub(crate) struct MeshChunkView<'a> {
     pub coord: (i32, i32, i32),
     pub column_cuts: bool,
     pub caps: bool,
-    /// Emits shader attributes, and then neither greedy textures nor caps.
+    /// Emits shader attributes, and then no greedy textures.
     pub shading: Option<&'a Shading<'a>>,
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn mesh_chunk(
     let mut prepared = if view.column_cuts {
         builder::mesh_columns(params, view.caps)?
     } else {
-        builder::mesh(params)?
+        builder::mesh(params, false)?
     };
     prepared.chunk_coord = Some(coord);
     Ok(prepared)
