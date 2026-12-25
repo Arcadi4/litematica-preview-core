@@ -195,6 +195,7 @@ fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<Prepar
         source_water: &source_water,
         liquids: (!liquids.is_empty()).then_some(&liquids),
         alias_missing_refs,
+        caps,
     };
     // The full halo shades and culls every face. Faces on a column cut come
     // from a second mesh of the edge blocks instead, which sees only the
@@ -344,6 +345,8 @@ struct Passes<'a> {
     atlas_only: &'a [bool],
     wet: &'a [Wet],
     plain: &'a [Option<InputBlock>],
+    /// Whether a cut can expose blocks that others enclose.
+    caps: bool,
     source_water: &'a InputBlock,
     liquids: Option<&'a FxHashMap<BlockPosition, &'a InputBlock>>,
     alias_missing_refs: bool,
@@ -415,7 +418,11 @@ impl Passes<'_> {
                 continue;
             }
             if self.config.cull_occluded_blocks
-                && culler.is_some_and(|c| c.is_fully_occluded(position))
+                && culler.is_some_and(|c| {
+                    // Cut faces stand in for blocks that fill their cell, and for fluids.
+                    c.is_fully_occluded(position)
+                        && (!self.caps || pass == Pass::Fluids || c.is_fully_opaque_at(position))
+                })
             {
                 continue;
             }

@@ -1243,6 +1243,53 @@ mod tests {
     }
 
     #[test]
+    fn an_enclosed_slab_is_there_for_a_cut_to_expose() {
+        use schematic_mesher::Direction;
+
+        let mut pack = crate::meshing::tests::test_pack();
+        let models = pack.pack_mut().models.get_mut("minecraft").unwrap();
+        let mut slab = models["block/packed_ice"].clone();
+        slab.elements[0].to[1] = 8.0;
+        for face in slab.elements[0].faces.values_mut() {
+            face.texture = "block/stone".into();
+        }
+        let top = slab.elements[0].faces.get_mut(&Direction::Up).unwrap();
+        top.cullface = None;
+        models.insert("block/packed_ice".into(), slab);
+        let mut blocks = vec![([4, 1, 4], "minecraft:packed_ice")];
+        for [x, y, z] in [
+            [3, 1, 4],
+            [5, 1, 4],
+            [4, 0, 4],
+            [4, 2, 4],
+            [4, 1, 3],
+            [4, 1, 5],
+        ] {
+            blocks.push(([x, y, z], "minecraft:stone"));
+        }
+        let quads_at_its_top = |caps: bool| {
+            let batch = column_batch(&mut column(&pack, &blocks, caps));
+            assert_cap_ranges(&batch);
+            let height = |vertex: &[u8]| {
+                let y = u16::from_le_bytes([vertex[2], vertex[3]]);
+                batch.origin[1] + batch.extent[1] * f32::from(y) / 65535.0
+            };
+            let ordinary = batch.parts.iter().filter(|part| !part.cap);
+            ordinary
+                .flat_map(|part| {
+                    batch.geometry[part.vertex_offset..part.index_offset].chunks_exact(4 * 24)
+                })
+                .filter(|quad| {
+                    quad.chunks_exact(24)
+                        .all(|vertex| (height(vertex) - 1.0).abs() < 0.001)
+                })
+                .count()
+        };
+        assert_eq!(quads_at_its_top(true), 1);
+        assert_eq!(quads_at_its_top(false), 0, "nothing can expose it");
+    }
+
+    #[test]
     fn a_model_without_top_culling_never_draws_a_second_visible_surface() {
         use schematic_mesher::Direction;
 
