@@ -10,6 +10,7 @@ use rustc_hash::FxHashMap;
 use schematic_mesher::mesher::lighting::{block_opacity, emission_level};
 use schematic_mesher::mesher::liquid;
 use schematic_mesher::{BlockPosition, Direction, InputBlock};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 /// Margin, in cells, that a lit volume needs around the cells it is read for.
@@ -540,6 +541,133 @@ impl LightGrid {
     }
 }
 
+/// The light one mesh reads.
+pub(crate) enum Light<'a> {
+    Grid(LightGrid),
+    Tiles(LightTiles<'a>),
+}
+
+impl<'a> Light<'a> {
+    /// Light the cells `min..max` as [`LightGrid::flood`] does, or in tiles when
+    /// they are too many for one grid. Both give the same levels.
+    pub(crate) fn new(
+        min: [i32; 3],
+        max: [i32; 3],
+        blocks: impl Iterator<Item = (BlockPosition, LightCell)>,
+        sky: &'a SkyTops,
+    ) -> Self {
+        if grid_size(min, max).is_some() {
+            Self::Grid(LightGrid::flood(min, max, blocks, sky))
+        } else {
+            Self::Tiles(LightTiles::new(min, max, blocks, sky))
+        }
+    }
+
+    /// See [`LightGrid::vertex`].
+    pub(crate) fn vertex(
+        &self,
+        block: BlockPosition,
+        position: [f32; 3],
+        normal: [f32; 3],
+    ) -> [f32; 2] {
+        match self {
+            Self::Grid(grid) => grid.vertex(block, position, normal),
+            Self::Tiles(tiles) => tiles.vertex(block, position, normal),
+        }
+    }
+}
+
+const SECTION_BITS: u32 = 4;
+const LIGHT_TILE_BITS: u32 = 7;
+
+/// The tile of [`LightTiles`] a cell belongs to.
+pub(crate) fn light_tile(cell: BlockPosition) -> [i32; 3] {
+    [cell.x, cell.y, cell.z].map(|value| value >> LIGHT_TILE_BITS)
+}
+
+/// Light of a volume too large for one grid. It floods a tile with its [`REACH`]
+/// margin when a vertex needs it and keeps only the last one, so read the
+/// vertices in the order of [`light_tile`].
+pub(crate) struct LightTiles<'a> {
+    min: [i32; 3],
+    max: [i32; 3],
+    /// The blocks of each 16-cell cube, by their index in it.
+    sections: FxHashMap<[i32; 3], Vec<(u16, LightCell)>>,
+    sky: &'a SkyTops,
+    lit: RefCell<Option<([i32; 3], LightGrid)>>,
+}
+
+impl<'a> LightTiles<'a> {
+    fn new(
+        min: [i32; 3],
+        max: [i32; 3],
+        blocks: impl Iterator<Item = (BlockPosition, LightCell)>,
+        sky: &'a SkyTops,
+    ) -> Self {
+        let mut sections: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        for (cell, light) in blocks {
+            let cell = [cell.x, cell.y, cell.z];
+            let index = cell.into_iter().fold(0, |index, value| {
+                index << SECTION_BITS | (value & ((1 << SECTION_BITS) - 1)) as u16
+            });
+            sections
+                .entry(cell.map(|value| value >> SECTION_BITS))
+                .or_default()
+                .push((index, light));
+        }
+        Self {
+            min,
+            max,
+            sections,
+            sky,
+            lit: RefCell::new(None),
+        }
+    }
+
+    fn vertex(&self, block: BlockPosition, position: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+        let tile = light_tile(block);
+        let mut lit = self.lit.borrow_mut();
+        if lit.as_ref().is_some_and(|(last, _)| *last != tile) {
+            *lit = None;
+        }
+        let (_, grid) = lit.get_or_insert_with(|| (tile, self.flood(tile)));
+        grid.vertex(block, position, normal)
+    }
+
+    fn flood(&self, tile: [i32; 3]) -> LightGrid {
+        let first = tile.map(|value| value << LIGHT_TILE_BITS);
+        let min = [0, 1, 2].map(|axis| first[axis].saturating_sub(REACH).max(self.min[axis]));
+        let max = [0, 1, 2].map(|axis| {
+            let last = first[axis] + ((1 << LIGHT_TILE_BITS) - 1);
+            last.saturating_add(REACH + 1).min(self.max[axis])
+        });
+        let [xs, ys, zs] =
+            [0, 1, 2].map(|axis| min[axis] >> SECTION_BITS..=(max[axis] - 1) >> SECTION_BITS);
+        let blocks = xs
+            .flat_map(|x| {
+                let zs = zs.clone();
+                ys.clone()
+                    .flat_map(move |y| zs.clone().map(move |z| [x, y, z]))
+            })
+            .filter_map(|section| Some((section, self.sections.get(&section)?)))
+            .flat_map(|(section, blocks)| {
+                let [x, y, z] = section.map(|value| value << SECTION_BITS);
+                let local = |index: u16, axis: u32| {
+                    i32::from(index) >> (axis * SECTION_BITS) & ((1 << SECTION_BITS) - 1)
+                };
+                blocks.iter().map(move |&(index, light)| {
+                    let cell = BlockPosition::new(
+                        x + local(index, 2),
+                        y + local(index, 1),
+                        z + local(index, 0),
+                    );
+                    (cell, light)
+                })
+            });
+        LightGrid::flood(min, max, blocks, self.sky)
+    }
+}
+
 /// The side a signed component along an axis (x, y, z) points to.
 fn toward(axis: usize, component: f32) -> Direction {
     const SIDES: [[Direction; 2]; 3] = [
@@ -756,10 +884,9 @@ mod tests {
         assert_eq!(far_level(EAST_STAIRS), 0);
     }
 
-    #[test]
-    fn adjacent_volumes_agree_on_their_border() {
-        // Mixed terrain up to y = 20 and a sparse canopy above the lower volumes.
-        let blocks = scene([-16; 3], [48; 3], |x, y, z| {
+    /// Mixed terrain up to y = 20 and a sparse canopy above it.
+    fn terrain() -> Scene {
+        scene([-16; 3], [48; 3], |x, y, z| {
             let mut hash = 0x9e37_79b9_7f4a_7c15u64;
             for value in [x, y, z] {
                 hash = (hash ^ value as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -777,7 +904,42 @@ mod tests {
                 (_, 26..=28) => EAST_STAIRS,
                 _ => AIR,
             }
-        });
+        })
+    }
+
+    #[test]
+    fn tiles_give_the_levels_of_one_grid() {
+        let blocks = terrain();
+        let sky = SkyTops::collect(blocks.iter().copied());
+        let (min, max) = ([-16 - REACH; 3], [48 + REACH; 3]);
+        let grid = LightGrid::flood(min, max, blocks.iter().copied(), &sky);
+        let tiles = LightTiles::new(min, max, blocks.iter().copied(), &sky);
+        let mut drawn: Vec<_> = blocks.iter().map(|(cell, _)| *cell).collect();
+        drawn.sort_by_key(|cell| light_tile(*cell));
+        let mut seen = std::collections::BTreeSet::new();
+        for cell in drawn {
+            seen.insert(light_tile(cell));
+            for side in Direction::ALL {
+                let (x, y, z) = side.offset();
+                let normal = [x, y, z].map(|value| value as f32);
+                let position = [
+                    cell.x as f32 + if x == 0 { 0.5 } else { normal[0] / 2.0 },
+                    cell.y as f32 + if y == 0 { -0.5 } else { normal[1] / 2.0 },
+                    cell.z as f32 + if z == 0 { 0.5 } else { normal[2] / 2.0 },
+                ];
+                assert_eq!(
+                    tiles.vertex(cell, position, normal),
+                    grid.vertex(cell, position, normal),
+                    "{side:?} of {cell:?}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn adjacent_volumes_agree_on_their_border() {
+        let blocks = terrain();
         let sky = SkyTops::collect(blocks.iter().copied());
         let volume = |core: [i32; 3]| {
             LightGrid::flood(

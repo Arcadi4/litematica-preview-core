@@ -21,7 +21,7 @@ use schematic_mesher::{
 };
 
 use super::EntityInstance;
-use super::light::{LightCell, LightGrid, light_cell};
+use super::light::{Light, LightCell, light_cell};
 use crate::batch::{
     CapLayer, CutGroup, CutSide, Liquid, PreparedMesh, ShadedPart, TaggedLayer, TextureKey,
 };
@@ -1623,7 +1623,7 @@ pub(crate) struct Shading<'a> {
     pub(crate) water: BlockRule,
     /// Light around the meshed blocks, [`REACH`](super::light::REACH) cells
     /// beyond them.
-    pub(crate) light: &'a LightGrid,
+    pub(crate) light: &'a Light<'a>,
 }
 
 /// Everything a shaded mesh needs to know about one palette state. Building it
@@ -2219,8 +2219,8 @@ impl ShadedBuild<'_> {
             positions, normals, ..
         } = &quad.quad;
         let light = std::array::from_fn(|corner| {
-            let grid = self.shading.light;
-            let [block, sky] = grid.vertex(source.cell, positions[corner], normals[corner]);
+            let light = self.shading.light;
+            let [block, sky] = light.vertex(source.cell, positions[corner], normals[corner]);
             [block, sky, quad.occlusion[corner]]
         });
         let layer = self.parts.entry(key).or_default();

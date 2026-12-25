@@ -10,7 +10,7 @@ use crate::batch::PreparedMesh;
 use crate::meshing::{
     self, EntityInstance,
     builder::{self, MeshParams, Shading, StateMesher, StateShading, Wet},
-    light::{LightGrid, REACH, SkyTops},
+    light::{Light, LightGrid, REACH, SkyTops},
 };
 use crate::shading::{BlockRule, ShaderRules};
 
@@ -105,7 +105,7 @@ impl SessionShading {
         columns: impl Iterator<Item = ((i32, i32), &'c DecodedChunk)> + Clone,
         blocks: &[(BlockPosition, u32)],
         entities: &[EntityInstance],
-    ) -> LightGrid {
+    ) -> Light<'static> {
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
         let drawn = blocks.iter().map(|(position, _)| *position);
@@ -128,10 +128,10 @@ impl SessionShading {
         };
         // Blocks above the grid still keep the sky out of it.
         let sky = SkyTops::collect(cells_below(i32::MAX));
-        LightGrid::flood(min, max, cells_below(max[1]), &sky)
+        Light::Grid(LightGrid::flood(min, max, cells_below(max[1]), &sky))
     }
 
-    pub(crate) fn with_light<'a>(&'a self, light: &'a LightGrid) -> Shading<'a> {
+    pub(crate) fn with_light<'a>(&'a self, light: &'a Light<'a>) -> Shading<'a> {
         Shading {
             states: &self.states,
             water: self.water,

@@ -245,7 +245,7 @@ mod tests {
     use crate::meshing::{
         self, ChunkMeshes, CompactBlocks, atlas,
         builder::{self, MeshParams, Shading, StateMesher},
-        light::{LightGrid, SkyTops},
+        light::{Light, SkyTops},
     };
     use crate::{CutGroup, CutSide, Liquid, MeshBatch, MeshPart};
 
@@ -360,10 +360,18 @@ mod tests {
 
     /// Mesh a schematic that fits one 16-block chunk.
     fn batch(schematic: UniversalSchematic, rules: Option<&dyn ShaderRules>) -> MeshBatch {
+        single_batch(schematic, Some(16), rules)
+    }
+
+    fn single_batch(
+        schematic: UniversalSchematic,
+        chunk_size: Option<i32>,
+        rules: Option<&dyn ShaderRules>,
+    ) -> MeshBatch {
         let pack = pack();
         let config = MeshConfig::new().with_greedy_meshing(rules.is_some());
         let source =
-            CompactBlocks::from_schematic(schematic, Some(16), None, false, &|| Ok(())).unwrap();
+            CompactBlocks::from_schematic(schematic, chunk_size, None, false, &|| Ok(())).unwrap();
         let mut chunks =
             ChunkMeshes::from_source(&source, &pack, &config, rules, &|| Ok(())).unwrap();
         let mesh = chunks.next().unwrap().unwrap();
@@ -469,6 +477,40 @@ mod tests {
         assert!(counts.contains_key(&-1));
     }
 
+    #[test]
+    fn a_huge_undivided_build_keeps_its_light() {
+        let lit = |far: bool| {
+            let stone = || BlockState::new("minecraft:stone");
+            let mut blocks = vec![(2, 1, 2, BlockState::new("minecraft:torch"))];
+            for (x, z) in (0..5).flat_map(|x| (0..5).map(move |z| (x, z))) {
+                blocks.extend([(x, 0, z, stone()), (x, 3, z, stone())]);
+            }
+            let mut schematic = build(&blocks);
+            if far {
+                let position = (4000.5, 4000.0, 4000.5);
+                schematic.add_entity(Entity::new("minecraft:armor_stand".into(), position));
+            }
+            let batch = single_batch(schematic, None, Some(&Rules(None)));
+            let stride = batch.vertex_stride as usize;
+            let mut light = Vec::new();
+            for part in &batch.parts {
+                let end = part.vertex_offset + part.vertex_count as usize * stride;
+                for vertex in batch.geometry[part.vertex_offset..end].chunks_exact(stride) {
+                    // Everything behind the position has the same layout in every batch.
+                    let vertex = &vertex[stride - 36..];
+                    if vertex[32..] == STONE.to_le_bytes() {
+                        light.push([vertex[8], vertex[9], vertex[10], vertex[16], vertex[17]]);
+                    }
+                }
+            }
+            light.sort_unstable();
+            light
+        };
+        let near = lit(false);
+        assert!(near.iter().any(|vertex| vertex[3] > 0 && vertex[4] < 255));
+        assert_eq!(lit(true), near);
+    }
+
     /// Position, normal and one more byte of every triangle corner.
     fn triangles(batch: &MeshBatch, byte: usize) -> Vec<[[u8; 13]; 3]> {
         let stride = batch.vertex_stride as usize;
@@ -559,6 +601,15 @@ mod tests {
     }
 
     #[test]
+    fn entity_models_keep_the_normals_of_the_mesher() {
+        let chest = || build(&[(0, 0, 0, BlockState::new("minecraft:chest"))]);
+        let (shaded, baked) = (batch(chest(), Some(&Rules(None))), batch(chest(), None));
+        for axis in 16..19 {
+            assert_eq!(triangles(&shaded, axis), triangles(&baked, axis));
+        }
+    }
+
+    #[test]
     fn entity_models_get_their_own_class_and_id() {
         let mut schematic = build(&[
             (0, 0, 0, BlockState::new("minecraft:stone")),
@@ -590,15 +641,6 @@ mod tests {
                 (PartClass::Entity, ARMOR_STAND, false),
             ]
         );
-    }
-
-    #[test]
-    fn entity_models_keep_the_normals_of_the_mesher() {
-        let chest = || build(&[(0, 0, 0, BlockState::new("minecraft:chest"))]);
-        let (shaded, baked) = (batch(chest(), Some(&Rules(None))), batch(chest(), None));
-        for axis in 16..19 {
-            assert_eq!(triangles(&shaded, axis), triangles(&baked, axis));
-        }
     }
 
     #[test]
@@ -661,7 +703,7 @@ mod tests {
             .map(|(block, wet)| mesher.shading(block, wet, &Rules(None)).unwrap())
             .collect();
         let sky = SkyTops::collect(std::iter::empty());
-        let light = LightGrid::flood([0; 3], [0; 3], std::iter::empty(), &sky);
+        let light = Light::new([0; 3], [0; 3], std::iter::empty(), &sky);
         let shading = Shading {
             states: &states,
             water: BlockRule::default(),

@@ -1007,7 +1007,7 @@ impl SourceShading {
         source: &CompactBlocks,
         blocks: &[(BlockPosition, u32)],
         entities: &[EntityInstance],
-    ) -> light::LightGrid {
+    ) -> light::Light<'_> {
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
         let cells = blocks.iter().map(|(position, _)| *position);
@@ -1022,7 +1022,7 @@ impl SourceShading {
         let near = source
             .blocks_in(min.map(i64::from), max.map(i64::from))
             .map(|(position, state)| (position, self.states[state as usize].light));
-        light::LightGrid::flood(min, max, near, &self.sky)
+        light::Light::new(min, max, near, &self.sky)
     }
 }
 
@@ -1129,11 +1129,18 @@ impl<'a> ChunkMeshes<'a> {
         let context = self.source.context(*coord);
         // Unpack once, exactly sized: the mesher consumes absolute positions,
         // and a batch's blocks are a few hundred kilobytes either way.
-        let blocks: Vec<(BlockPosition, u32)> = chunk.records(origin).collect();
+        let mut blocks: Vec<(BlockPosition, u32)> = chunk.records(origin).collect();
         let light = self
             .shading
             .as_ref()
             .map(|shading| shading.light(self.source, &blocks, entities));
+        let mut entities = Cow::Borrowed(entities.as_slice());
+        if let Some(light::Light::Tiles(_)) = light {
+            blocks.sort_by_key(|(position, _)| light::light_tile(*position));
+            entities
+                .to_mut()
+                .sort_by_key(|entity| light::light_tile(entity.cell));
+        }
         let shading = self
             .shading
             .as_ref()
@@ -1153,7 +1160,7 @@ impl<'a> ChunkMeshes<'a> {
             wet: &self.wet,
             blocks: &blocks,
             context: &context,
-            entities,
+            entities: &entities,
             bounds,
             alias_missing_refs: false,
             font: self.font.as_ref(),
