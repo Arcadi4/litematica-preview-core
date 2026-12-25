@@ -144,8 +144,9 @@ Every block face uses the atlas in this layout, so there are no greedy textures.
 To cut such a batch, use `batch.shaded_caps` in place of `batch.caps`. It keeps the
 hidden faces of all layers in a compact form. `expose(low, high)` returns the geometry
 for showing only layers `low` to `high`: the top faces of `high` and the bottom faces of
-`low`, encoded in the batch's `origin` and `extent`. `MeshStream::with_rules` always
-includes them. Sessions include them with `caps: true`, through `open_columns` only.
+`low`, encoded in the batch's `origin` and `extent`. `largest_cut` tells how much memory
+that takes at most. `MeshStream::with_rules` always includes these faces. Sessions
+include them with `caps: true`, through `open_columns` only.
 
 Light comes from the blocks, not from light saved in a world. `material_maps`
 on `MeshStream` and `PackAtlas` returns the pack's normal and specular textures,

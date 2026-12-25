@@ -26,6 +26,7 @@ pub struct ShadedCaps {
     rows: Vec<Row>,
     /// Each layer with rows and the index of its first one.
     layers: Vec<(i32, usize)>,
+    largest: [usize; 2],
 }
 
 /// The faces of one cut in the layout and the box of their batch.
@@ -126,6 +127,33 @@ impl ShadedCaps {
         })
     }
 
+    /// The most geometry bytes that the top faces and that the bottom faces of any one layer
+    /// take in [`Self::expose`], for hosts that reserve memory for a cut before it moves.
+    pub fn largest_cut(&self) -> [usize; 2] {
+        self.largest
+    }
+
+    fn measure(&self) -> [usize; 2] {
+        let mut largest = [0; 2];
+        for &(layer, _) in &self.layers {
+            let mut vertices = [[0; PARTS]; 2];
+            for row in self.rows_at(layer) {
+                let model = &self.models[row.model as usize];
+                for (vertices, faces) in vertices.iter_mut().zip([&model.tops, &model.bottoms]) {
+                    for face in &self.faces[faces.clone()] {
+                        vertices[part_of(face)] += row.length as usize * 4;
+                    }
+                }
+            }
+            for (largest, vertices) in largest.iter_mut().zip(vertices) {
+                let bytes = vertices
+                    .map(|count| count * SHADER_VERTEX_STRIDE + count / 4 * 6 * index_size(count));
+                *largest = (*largest).max(bytes.iter().sum());
+            }
+        }
+        largest
+    }
+
     /// Bytes this retains.
     pub fn byte_length(&self) -> usize {
         size_of_val(self.faces.as_slice())
@@ -169,6 +197,10 @@ impl ShadedCaps {
 
 /// Opaque before cutout before blended, and lava before water before the rest.
 const PARTS: usize = 9;
+
+fn index_size(vertices: usize) -> usize {
+    if vertices <= 65_536 { 2 } else { 4 }
+}
 
 fn part_of(face: &ShadedFace) -> usize {
     let liquid = match face.liquid {
@@ -240,7 +272,7 @@ impl CapPart {
         let vertex_offset = exposed.geometry.len();
         exposed.geometry.extend_from_slice(&self.vertices);
         let index_offset = exposed.geometry.len();
-        let index_size = if vertex_count <= 65_536 { 2 } else { 4 };
+        let index_size = index_size(vertex_count as usize);
         for base in (0..vertex_count).step_by(4) {
             for corner in [0, 1, 2, 0, 2, 3] {
                 let index = (base + corner).to_le_bytes();
@@ -321,6 +353,7 @@ impl CapCollector {
         }
         caps.rows = rows.into_iter().map(|(_, row)| row).collect();
         caps.layers.shrink_to_fit();
+        caps.largest = caps.measure();
         (!caps.rows.is_empty()).then_some(caps)
     }
 }

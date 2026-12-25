@@ -541,6 +541,16 @@ mod tests {
         let rules = Rules(None);
         let whole = batch(build(&blocks), Some(&rules));
         let caps = whole.shaded_caps.as_ref().unwrap();
+        let largest = |cut: &dyn Fn(i32) -> [i32; 2]| {
+            let bytes = (-1..5).map(|y| {
+                let [low, high] = cut(y);
+                caps.expose(low, high).geometry.len()
+            });
+            bytes.max().unwrap()
+        };
+        let tops = largest(&|y| [i32::MIN, y]);
+        assert_eq!(caps.largest_cut(), [tops, largest(&|y| [y, i32::MAX])]);
+        assert!(tops > 0);
         for (low, high) in [(0, 0), (0, 1), (1, 2), (2, 3), (3, 3)] {
             let kept: Vec<_> = blocks
                 .iter()
