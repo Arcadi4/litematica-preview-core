@@ -11,7 +11,7 @@ use schematic_mesher::{BlockPosition, MeshLayer};
 /// | 16 | SNORM8x4 | normal |
 /// | 20 | UNORM8x4 | tint, free of ambient occlusion and light |
 /// | 24 | UNORM8x4 | block light, sky light, ambient occlusion (1 is open), 0 |
-/// | 28 | SNORM8x4 | tangent along +U; `cross(normal, tangent.xyz) * w` follows +V |
+/// | 28 | SNORM8x4 | tangent along +U; `cross(tangent.xyz, normal) * w` follows +V |
 /// | 32 | UNORM16x2 | centre of the UV rectangle the quad samples |
 /// | 36 | SINT8x4 | 64 * (block centre - vertex) clamped to ±127, then light emission 0..=15 |
 /// | 40 | SINT32 | ID from the rules |
@@ -177,7 +177,7 @@ impl Surface {
                 } else {
                     [0.0, 1.0, 0.0]
                 });
-        let mirrored = dot(cross(normal, tangent), along_v) < 0.0;
+        let mirrored = dot(cross(tangent, normal), along_v) < 0.0;
         let [x, y, z] = tangent.map(|value| (value * 127.0).round() as i8);
         let mid_uv = std::array::from_fn(|axis| {
             let (low, high) = uvs
@@ -503,7 +503,7 @@ mod tests {
                 ..
             } = quad[0];
             let tangent = [x, y, z];
-            let bitangent = cross(normal, tangent).map(|value| value * handedness);
+            let bitangent = cross(tangent, normal).map(|value| value * handedness);
             let size: [f32; 2] = std::array::from_fn(|axis| (mid_uv[axis] - uv[axis]).abs() * 2.0);
             for vertex in quad {
                 let [u, v]: [f32; 2] =
