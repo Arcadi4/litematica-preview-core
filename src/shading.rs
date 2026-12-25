@@ -194,6 +194,25 @@ impl Surface {
     }
 }
 
+/// The normal of a quad's plane, on the side of the mesher's `normal`. That one
+/// belongs to the part as it was modelled, which rotated parts such as crossed
+/// plants no longer face. It stays when it fits.
+pub(crate) fn plane_normal(positions: &[[f32; 3]; 4], normal: [f32; 3]) -> [f32; 3] {
+    let diagonal = |from: usize, to: usize| -> [f32; 3] {
+        std::array::from_fn(|axis| positions[to][axis] - positions[from][axis])
+    };
+    let Some(plane) = unit(cross(diagonal(1, 3), diagonal(0, 2))) else {
+        return normal;
+    };
+    // Entity models wind the other way around than block models.
+    let along = dot(plane, normal);
+    if along.abs() > 0.999 {
+        normal
+    } else {
+        plane.map(|value| value * along.signum())
+    }
+}
+
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -217,8 +236,9 @@ mod tests {
 
     use nucleation::meshing::{MeshConfig, ResourcePackSource};
     use nucleation::{BlockState, Entity, UniversalSchematic};
+    use schematic_mesher::BoundingBox;
     use schematic_mesher::resource_pack::{BlockModel, BlockstateDefinition, ModelVariant};
-    use schematic_mesher::{BoundingBox, types::Direction};
+    use schematic_mesher::types::{Axis, Direction, ElementRotation};
 
     use super::*;
     use crate::batch::BatchPacker;
@@ -290,11 +310,20 @@ mod tests {
                 _ => {}
             }
         }
+        let mut leaning = turned.clone();
+        leaning.rotation = Some(ElementRotation {
+            origin: [8.0; 3],
+            axis: Axis::Y,
+            angle: 45.0,
+            rescale: false,
+            euler: None,
+        });
         for (name, element) in [
             ("grass_block", tinted),
             ("oak_slab", slab),
             ("wide", wide),
             ("turned", turned),
+            ("leaning", leaning),
         ] {
             let model = format!("block/{name}");
             pack.add_model(
@@ -485,43 +514,48 @@ mod tests {
 
     #[test]
     fn tangent_frames_follow_the_texture_on_every_face() {
-        let batch = batch(
-            build(&[(0, 0, 0, BlockState::new("minecraft:turned"))]),
-            Some(&Rules(None)),
-        );
-        let vertices = all_vertices(&batch);
-        let quads = vertices.as_chunks::<4>().0;
-        assert_eq!(quads.len(), 6);
-        let mut normals = Vec::new();
-        for quad in quads {
-            let Vertex {
-                position,
-                uv,
-                normal,
-                tangent: [x, y, z, handedness],
-                mid_uv,
-                ..
-            } = quad[0];
-            let tangent = [x, y, z];
-            let bitangent = cross(tangent, normal).map(|value| value * handedness);
-            let size: [f32; 2] = std::array::from_fn(|axis| (mid_uv[axis] - uv[axis]).abs() * 2.0);
-            for vertex in quad {
-                let [u, v]: [f32; 2] =
-                    std::array::from_fn(|axis| (vertex.uv[axis] - uv[axis]) / size[axis]);
-                let expected = std::array::from_fn(|axis| {
-                    position[axis] + tangent[axis] * u + bitangent[axis] * v
-                });
-                assert!(
-                    near(vertex.position, expected, 0.02),
-                    "normal {normal:?}: {:?} is not {expected:?}",
-                    vertex.position
-                );
+        for name in ["minecraft:turned", "minecraft:leaning"] {
+            let batch = batch(
+                build(&[(0, 0, 0, BlockState::new(name))]),
+                Some(&Rules(None)),
+            );
+            let vertices = all_vertices(&batch);
+            let quads = vertices.as_chunks::<4>().0;
+            assert_eq!(quads.len(), 6);
+            let mut normals = Vec::new();
+            for quad in quads {
+                let Vertex {
+                    position,
+                    uv,
+                    normal,
+                    tangent: [x, y, z, handedness],
+                    mid_uv,
+                    ..
+                } = quad[0];
+                let tangent = [x, y, z];
+                let bitangent = cross(tangent, normal).map(|value| value * handedness);
+                let size: [f32; 2] =
+                    std::array::from_fn(|axis| (mid_uv[axis] - uv[axis]).abs() * 2.0);
+                for vertex in quad {
+                    let [u, v]: [f32; 2] =
+                        std::array::from_fn(|axis| (vertex.uv[axis] - uv[axis]) / size[axis]);
+                    let expected = std::array::from_fn(|axis| {
+                        position[axis] + tangent[axis] * u + bitangent[axis] * v
+                    });
+                    assert!(
+                        near(vertex.position, expected, 0.02),
+                        "{name} {normal:?}: {:?} is not {expected:?}",
+                        vertex.position
+                    );
+                }
+                // The cube is centred on the origin, so its sides face away from it.
+                assert!(dot(normal, position) > 0.0, "{name} {normal:?}");
+                normals.push(normal.map(|value| (value * 100.0) as i32));
             }
-            normals.push(normal.map(|value| value as i32));
+            normals.sort_unstable();
+            normals.dedup();
+            assert_eq!(normals.len(), 6);
         }
-        normals.sort_unstable();
-        normals.dedup();
-        assert_eq!(normals.len(), 6);
     }
 
     #[test]
@@ -556,6 +590,15 @@ mod tests {
                 (PartClass::Entity, ARMOR_STAND, false),
             ]
         );
+    }
+
+    #[test]
+    fn entity_models_keep_the_normals_of_the_mesher() {
+        let chest = || build(&[(0, 0, 0, BlockState::new("minecraft:chest"))]);
+        let (shaded, baked) = (batch(chest(), Some(&Rules(None))), batch(chest(), None));
+        for axis in 16..19 {
+            assert_eq!(triangles(&shaded, axis), triangles(&baked, axis));
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::batch::{
     CapLayer, CutGroup, CutSide, Liquid, PreparedMesh, ShadedPart, TaggedLayer, TextureKey,
 };
 use crate::shading::{
-    BlockRule, PartClass, QuadSource, RenderLayer, ShaderLayer, ShaderRules, Surface,
+    BlockRule, PartClass, QuadSource, RenderLayer, ShaderLayer, ShaderRules, Surface, plane_normal,
 };
 
 /// Greedy materials have no alpha-test layer. States that can emit a binary-alpha
@@ -1839,7 +1839,8 @@ impl<'a> StateMesher<'a> {
                 ));
             }
             let mut faces = faces.into_iter();
-            for (quad, pattern) in read_quads(&mesh) {
+            for (mut quad, pattern) in read_quads(&mesh) {
+                quad.normals = [plane_normal(&quad.positions, quad.normals[0]); 4];
                 let face = faces.next();
                 let class = if face.is_some() {
                     PartClass::Terrain
