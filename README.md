@@ -15,7 +15,7 @@ caller. Consumers upload the buffers without repacking vertices or indices.
 
 ```toml
 [dependencies]
-litematica-preview-core = "0.4.0"
+litematica-preview-core = "0.5.0"
 ```
 
 `load_chunks` is the main entry point: it decodes input, meshes it against a
@@ -190,7 +190,7 @@ receives:
 
 ```bash
 cargo package --locked --allow-dirty
-cargo test --manifest-path target/package/litematica-preview-core-0.4.0/Cargo.toml --lib --locked
+cargo test --manifest-path target/package/litematica-preview-core-0.5.0/Cargo.toml --lib --locked
 ```
 
 ## License
