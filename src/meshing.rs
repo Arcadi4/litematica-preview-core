@@ -1098,6 +1098,31 @@ impl<'a> ChunkMeshes<'a> {
         std::mem::take(&mut self.atlas.pixels)
     }
 
+    /// Only short classic jobs can run without the coordinator polling in
+    /// parallel. Even a few blocks can span a large greedy or culler grid,
+    /// require a large atlas copy, or draw on a dense neighbouring chunk.
+    pub(super) fn can_mesh_inline(&self, index: usize) -> bool {
+        let (_, blocks, entities) = &self.source.chunks[index];
+        if blocks.len() > 8
+            || !entities.is_empty()
+            || self.shading.is_some()
+            || self.source.block_entity_count != 0
+            || self.source.palette.len() > 64
+            || self.atlas.width > 256
+            || self.atlas.regions.len() > 128
+        {
+            return false;
+        }
+        let small_grid = self.source.chunk_size.is_some_and(|size| size <= 64) || {
+            let (x, y, z) = self.source.content_dimensions();
+            x.max(y).max(z) <= 64
+        };
+        small_grid
+            && (self.source.block_count <= 1024
+                || (!self.config.cull_hidden_faces
+                    && self.wet.iter().all(|wet| matches!(wet, builder::Wet::Dry))))
+    }
+
     pub(super) fn mesh_at(&self, index: usize) -> Result<PreparedMesh, String> {
         let (coord, chunk, entities) = &self.source.chunks[index];
         let origin = self.source.origin_of(*coord);
@@ -1116,10 +1141,21 @@ impl<'a> ChunkMeshes<'a> {
             )
             .expect("Only occupied groups are retained")
         };
-        let context = self.source.context(*coord);
         // Unpack once, exactly sized: the mesher consumes absolute positions,
         // and a batch's blocks are a few hundred kilobytes either way.
         let mut blocks: Vec<(BlockPosition, u32)> = chunk.records(origin).collect();
+        // Without culling, only the liquid pass reads neighbours in a classic
+        // chunk. A waterlogged host also emits water and needs the full halo.
+        let context = if self.config.cull_hidden_faces
+            || self.shading.is_some()
+            || blocks
+                .iter()
+                .any(|&(_, state)| !matches!(self.wet[state as usize], builder::Wet::Dry))
+        {
+            self.source.context(*coord)
+        } else {
+            Vec::new()
+        };
         let light = self
             .shading
             .as_ref()

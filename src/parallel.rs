@@ -21,6 +21,13 @@ pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// Keep the worker panic boundary even when the coordinator runs a tiny job
+/// itself. Host callbacks stay outside this boundary.
+pub(crate) fn run_task<R>(work: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("A parallel preview worker panicked.".into()))
+}
+
 /// Persistent scoped workers each own one task/result slot. Memory-first mode
 /// drains a complete window before refilling; speed-first mode refills each slot
 /// immediately after its ordered result is consumed. Both admit at most
@@ -56,14 +63,10 @@ pub(crate) fn ordered<T: Send, R: Send>(
                     .name("preview-compute".into())
                     .spawn_scoped(scope, move || {
                         while let Ok(job) = receive.recv() {
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    check_cancelled(cancelled)?;
-                                    work(job, cancelled)
-                                }))
-                                .unwrap_or_else(|_| {
-                                    Err("A parallel preview worker panicked.".into())
-                                });
+                            let result = run_task(|| {
+                                check_cancelled(cancelled)?;
+                                work(job, cancelled)
+                            });
                             if let Err(error) = &result {
                                 worker_error
                                     .lock()

@@ -109,33 +109,46 @@ impl<'a> MeshStream<'a> {
         if self.next_batch == self.chunks.batch_count() {
             return Ok(None);
         }
-        if self.pending.is_empty() {
-            let end = self
-                .next_batch
-                .saturating_add(self.workers)
-                .min(self.chunks.batch_count());
-            let mut generated = VecDeque::with_capacity(end - self.next_batch);
-            parallel::ordered(
-                (self.next_batch..end).map(Ok),
-                self.workers,
-                true,
-                |index, cancelled| {
-                    parallel::check_cancelled(cancelled)?;
-                    self.chunks.mesh_at(index)
-                },
-                |output| {
-                    generated.push_back(output);
-                    Ok(())
-                },
-                current,
-            )?;
-            self.pending = generated;
-        }
-        current()?;
-        let output = self.pending.pop_front().expect("nonempty mesh window");
+        let output = if self.pending.is_empty() && self.chunks.can_mesh_inline(self.next_batch) {
+            // A sparse leading chunk need not wait for the rest of a window.
+            // Leave the full worker budget for the next substantial job.
+            let result = parallel::run_task(|| self.chunks.mesh_at(self.next_batch));
+            current()?;
+            result?
+        } else {
+            if self.pending.is_empty() {
+                self.fill_window(current)?;
+            }
+            current()?;
+            self.pending.pop_front().expect("nonempty mesh window")
+        };
         self.next_batch += 1;
         let batch = self.packer.pack(output)?;
         current()?;
         Ok(Some(batch))
+    }
+
+    fn fill_window(&mut self, current: &impl Fn() -> Result<(), String>) -> Result<(), String> {
+        let end = self
+            .next_batch
+            .saturating_add(self.workers)
+            .min(self.chunks.batch_count());
+        // Reuse the empty queue, but publish it only after the entire window
+        // succeeds. Cancellation or a panic must drop any partial results.
+        let mut generated = std::mem::take(&mut self.pending);
+        generated.reserve_exact(end - self.next_batch);
+        parallel::ordered(
+            (self.next_batch..end).map(Ok),
+            self.workers,
+            true,
+            |index, _| self.chunks.mesh_at(index),
+            |output| {
+                generated.push_back(output);
+                Ok(())
+            },
+            current,
+        )?;
+        self.pending = generated;
+        Ok(())
     }
 }
