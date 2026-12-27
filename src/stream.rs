@@ -245,3 +245,45 @@ impl<'a> MeshStream<'a> {
         self.chunks.chunk_bounds(index)
     }
 }
+
+#[test]
+fn work_windows_expand_for_small_meshes_and_shrink_at_a_detail_boundary() {
+    use crate::meshing::{CompactBlocks, tests::test_pack};
+    use nucleation::{BlockState, UniversalSchematic};
+
+    let mut model = UniversalSchematic::new("variable detail".into());
+    let stone = BlockState::new("minecraft:stone");
+    for x in 0..14 {
+        // Enough blocks in every chunk to exercise the worker path. Isolated
+        // blocks prevent greedy merging in the two larger chunks.
+        let count = if (7..9).contains(&x) { 128 } else { 9 };
+        for i in 0..count {
+            model.set_block(32 * x + 2 * (i % 16), 2 * (i / 16), 0, &stone);
+        }
+    }
+    let current = || Ok(());
+    let source = DecodedSchematic {
+        source: CompactBlocks::from_schematic(model, Some(32), None, false, &current).unwrap(),
+        warnings: Vec::new(),
+    };
+    let pack = test_pack();
+    let mut stream = MeshStream::new(&source, &pack, &crate::mesh_config(), 4, &current).unwrap();
+    let small = stream.chunks.mesh_at(0).unwrap().retained_bytes();
+    stream.set_work_budget(4 * small);
+    for x in 0..14 {
+        let batch = stream.next(&current).unwrap().unwrap();
+        assert_eq!(batch.chunk_coord, Some((x, 0, 0)));
+        match x {
+            // Return the first result alone, then use all four workers.
+            0 => assert!(stream.pending.is_empty()),
+            1 => assert_eq!(stream.pending.len(), 3),
+            // Only 5 and 6 fit. Retry 7 and 8 individually, in order.
+            5 => assert_eq!(stream.pending.len(), 1),
+            7 | 8 => assert!(stream.pending.is_empty()),
+            // The smaller result at 9 allows another full window.
+            10 => assert_eq!(stream.pending.len(), 3),
+            _ => {}
+        }
+    }
+    assert!(stream.next(&current).unwrap().is_none());
+}
