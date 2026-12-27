@@ -27,6 +27,7 @@ pub struct ShadedCaps {
     /// Each layer with rows and the index of its first one.
     layers: Vec<(i32, usize)>,
     largest: [usize; 2],
+    bounds: Bounds,
 }
 
 /// The faces of one cut in the layout and the box of their batch.
@@ -87,23 +88,49 @@ impl ShadedCaps {
     /// The top faces of layer `high` and the bottom faces of layer `low`, which hiding
     /// the layers above and below them exposes. The sky lights them fully.
     pub fn expose(&self, low: i32, high: i32) -> ExposedCaps {
-        let quantizer = Quantizer::new(self.origin, self.extent);
-        let mut parts: [CapPart; PARTS] = std::array::from_fn(|_| CapPart::default());
-        for (layer, top) in [(high, true), (low, false)] {
-            for row in self.rows_at(layer) {
-                let model = &self.models[row.model as usize];
-                let faces = if top { &model.tops } else { &model.bottoms };
-                for face in &self.faces[faces.clone()] {
-                    parts[part_of(face)].push(&quantizer, face, row, layer);
-                }
+        let mut parts = [[CapPart::default(); 2]; PARTS];
+        for (side, layer) in [high, low].into_iter().enumerate() {
+            for (row, face) in self.faces_at(layer, side == 0) {
+                parts[part_of(face)][side].vertices += row.length as usize * 4;
+            }
+        }
+
+        let mut length = 0;
+        let mut count = 0;
+        for [top, bottom] in &mut parts {
+            // Keep one draw unless it would widen either side's indices beyond
+            // the space included in largest_cut.
+            let combined = top.vertices + bottom.vertices;
+            if index_size(combined) == index_size(top.vertices.min(bottom.vertices)) {
+                top.vertices = combined;
+                bottom.vertices = 0;
+            }
+            for part in [top, bottom] {
+                part.cursor = length;
+                length += geometry_size(part.vertices);
+                count += usize::from(part.vertices != 0);
             }
         }
         let mut exposed = ExposedCaps {
-            geometry: Vec::new(),
-            parts: Vec::new(),
+            geometry: vec![0; length],
+            parts: Vec::with_capacity(count),
         };
-        for (index, part) in parts.into_iter().enumerate() {
-            part.append(index, &mut exposed);
+        let quantizer = Quantizer::new(self.origin, self.extent);
+        for (layer, top) in [(high, true), (low, false)] {
+            for (row, face) in self.faces_at(layer, top) {
+                let [upper, lower] = &mut parts[part_of(face)];
+                let part = if top || lower.vertices == 0 {
+                    upper
+                } else {
+                    lower
+                };
+                part.write(&mut exposed.geometry, &quantizer, face, row, layer);
+            }
+        }
+        for (index, sides) in parts.into_iter().enumerate() {
+            for part in sides {
+                part.finish(index, &mut exposed);
+            }
         }
         exposed
     }
@@ -129,12 +156,14 @@ impl ShadedCaps {
 
     /// The most geometry bytes that the top faces and that the bottom faces of any one layer
     /// take in [`Self::expose`], for hosts that reserve memory for a cut before it moves.
+    /// Their sum also bounds the size of any two-sided cut.
     pub fn largest_cut(&self) -> [usize; 2] {
         self.largest
     }
 
-    fn measure(&self) -> [usize; 2] {
+    fn measure(&mut self) {
         let mut largest = [0; 2];
+        let mut bounds = Bounds::default();
         for &(layer, _) in &self.layers {
             let mut vertices = [[0; PARTS]; 2];
             for row in self.rows_at(layer) {
@@ -142,16 +171,16 @@ impl ShadedCaps {
                 for (vertices, faces) in vertices.iter_mut().zip([&model.tops, &model.bottoms]) {
                     for face in &self.faces[faces.clone()] {
                         vertices[part_of(face)] += row.length as usize * 4;
+                        bounds.include(row, layer, face);
                     }
                 }
             }
             for (largest, vertices) in largest.iter_mut().zip(vertices) {
-                let bytes = vertices
-                    .map(|count| count * SHADER_VERTEX_STRIDE + count / 4 * 6 * index_size(count));
-                *largest = (*largest).max(bytes.iter().sum());
+                *largest = (*largest).max(vertices.into_iter().map(geometry_size).sum());
             }
         }
-        largest
+        self.largest = largest;
+        self.bounds = bounds;
     }
 
     /// Bytes this retains.
@@ -173,19 +202,19 @@ impl ShadedCaps {
         &self.rows[self.layers[index].1..end.map_or(self.rows.len(), |(_, start)| *start)]
     }
 
-    /// The box around the blocks that have faces here.
+    fn faces_at(&self, layer: i32, top: bool) -> impl Iterator<Item = (&Row, &ShadedFace)> {
+        self.rows_at(layer).iter().flat_map(move |row| {
+            let model = &self.models[row.model as usize];
+            let faces = if top { &model.tops } else { &model.bottoms };
+            self.faces[faces.clone()]
+                .iter()
+                .map(move |face| (row, face))
+        })
+    }
+
+    /// The box around the stored faces, including corners outside their blocks.
     pub(crate) fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        let mut min = [f32::INFINITY; 3];
-        let mut max = [f32::NEG_INFINITY; 3];
-        for &(layer, _) in &self.layers {
-            for row in self.rows_at(layer) {
-                let first = [row.x as f32, layer as f32, row.z as f32];
-                let last = [first[0] + (row.length - 1) as f32, first[1], first[2]];
-                min = min3(min, first.map(|value| value - 0.5));
-                max = max3(max, last.map(|value| value + 0.5));
-            }
-        }
-        (min, max)
+        (self.bounds.min, self.bounds.max)
     }
 
     /// Fixes the box the exposed faces are encoded in.
@@ -200,6 +229,10 @@ const PARTS: usize = 9;
 
 fn index_size(vertices: usize) -> usize {
     if vertices <= 65_536 { 2 } else { 4 }
+}
+
+fn geometry_size(vertices: usize) -> usize {
+    vertices * SHADER_VERTEX_STRIDE + vertices / 4 * 6 * index_size(vertices)
 }
 
 fn part_of(face: &ShadedFace) -> usize {
@@ -219,65 +252,87 @@ fn max3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|axis| a[axis].max(b[axis]))
 }
 
-struct CapPart {
-    vertices: Vec<u8>,
+#[derive(Clone, Copy)]
+struct Bounds {
     min: [f32; 3],
     max: [f32; 3],
 }
 
-impl Default for CapPart {
+impl Default for Bounds {
     fn default() -> Self {
         Self {
-            vertices: Vec::new(),
             min: [f32::INFINITY; 3],
             max: [f32::NEG_INFINITY; 3],
         }
     }
 }
 
-impl CapPart {
-    fn push(&mut self, quantizer: &Quantizer, face: &ShadedFace, row: &Row, layer: i32) {
-        // Only x changes along the row.
-        let mut quad = [0; 4 * SHADER_VERTEX_STRIDE];
-        let (first, last) = (row.x as f32, (row.x + (row.length - 1) as i32) as f32);
-        let vertices = quad.as_chunks_mut::<SHADER_VERTEX_STRIDE>().0;
-        for (vertex, (corner, surface)) in vertices
-            .iter_mut()
-            .zip(face.corners.iter().zip(&face.surfaces))
-        {
-            let y = layer as f32 + corner[1];
-            let z = row.z as f32 + corner[2];
-            vertex[2..4].copy_from_slice(&quantizer.encode(1, y));
-            vertex[4..6].copy_from_slice(&quantizer.encode(2, z));
-            vertex[8..].copy_from_slice(surface);
-            self.min = min3(self.min, [first + corner[0], y, z]);
-            self.max = max3(self.max, [last + corner[0], y, z]);
-        }
-        self.vertices.reserve(row.length as usize * quad.len());
-        for step in 0..row.length as i32 {
-            let x = (row.x + step) as f32;
-            let vertices = quad.as_chunks_mut::<SHADER_VERTEX_STRIDE>().0;
-            for (vertex, corner) in vertices.iter_mut().zip(&face.corners) {
-                vertex[..2].copy_from_slice(&quantizer.encode(0, x + corner[0]));
-            }
-            self.vertices.extend_from_slice(&quad);
+impl Bounds {
+    fn include(&mut self, row: &Row, layer: i32, face: &ShadedFace) {
+        let first = row.x as f32;
+        let last = (i64::from(row.x) + i64::from(row.length) - 1) as f32;
+        for [x, y, z] in face.corners {
+            let y = layer as f32 + y;
+            let z = row.z as f32 + z;
+            self.min = min3(self.min, [first + x, y, z]);
+            self.max = max3(self.max, [last + x, y, z]);
         }
     }
+}
 
-    fn append(self, index: usize, exposed: &mut ExposedCaps) {
-        let vertex_count = (self.vertices.len() / SHADER_VERTEX_STRIDE) as u32;
-        if vertex_count == 0 {
+#[derive(Clone, Copy, Default)]
+struct CapPart {
+    vertices: usize,
+    cursor: usize,
+    bounds: Bounds,
+}
+
+impl CapPart {
+    fn write(
+        &mut self,
+        geometry: &mut [u8],
+        quantizer: &Quantizer,
+        face: &ShadedFace,
+        row: &Row,
+        layer: i32,
+    ) {
+        self.bounds.include(row, layer, face);
+        // Only x changes along the row.
+        let yz = face.corners.map(|[_, y, z]| {
+            [
+                quantizer.encode(1, layer as f32 + y),
+                quantizer.encode(2, row.z as f32 + z),
+            ]
+        });
+        const QUAD: usize = 4 * SHADER_VERTEX_STRIDE;
+        let end = self.cursor + row.length as usize * QUAD;
+        let quads = geometry[self.cursor..end].as_chunks_mut::<QUAD>().0;
+        for (step, quad) in quads.iter_mut().enumerate() {
+            let x = (i64::from(row.x) + step as i64) as f32;
+            let vertices = quad.as_chunks_mut::<SHADER_VERTEX_STRIDE>().0;
+            for (i, vertex) in vertices.iter_mut().enumerate() {
+                vertex[..2].copy_from_slice(&quantizer.encode(0, x + face.corners[i][0]));
+                vertex[2..6].copy_from_slice(yz[i].as_flattened());
+                vertex[8..].copy_from_slice(&face.surfaces[i]);
+            }
+        }
+        self.cursor = end;
+    }
+
+    fn finish(self, index: usize, exposed: &mut ExposedCaps) {
+        if self.vertices == 0 {
             return;
         }
-        let vertex_offset = exposed.geometry.len();
-        exposed.geometry.extend_from_slice(&self.vertices);
-        let index_offset = exposed.geometry.len();
-        let index_size = index_size(vertex_count as usize);
-        for base in (0..vertex_count).step_by(4) {
-            for corner in [0, 1, 2, 0, 2, 3] {
-                let index = (base + corner).to_le_bytes();
-                exposed.geometry.extend_from_slice(&index[..index_size]);
-            }
+        let vertex_count = self.vertices as u32;
+        let index_offset = self.cursor;
+        let vertex_offset = index_offset - self.vertices * SHADER_VERTEX_STRIDE;
+        let index_size = index_size(self.vertices);
+        let end = vertex_offset + geometry_size(self.vertices);
+        let indices = &mut exposed.geometry[index_offset..end];
+        if index_size == 2 {
+            write_indices::<2>(indices);
+        } else {
+            write_indices::<4>(indices);
         }
         exposed.parts.push(MeshPart {
             vertex_offset,
@@ -292,9 +347,19 @@ impl CapPart {
             liquid: [Some(Liquid::Lava), Some(Liquid::Water), None][index % 3],
             cap: true,
             class: PartClass::Terrain,
-            min: self.min,
-            max: self.max,
+            min: self.bounds.min,
+            max: self.bounds.max,
         });
+    }
+}
+
+fn write_indices<const SIZE: usize>(indices: &mut [u8]) {
+    for (quad, bytes) in indices.chunks_exact_mut(6 * SIZE).enumerate() {
+        let base = quad as u32 * 4;
+        let indices = bytes.as_chunks_mut::<SIZE>().0;
+        for (index, corner) in indices.iter_mut().zip([0, 1, 2, 0, 2, 3]) {
+            index.copy_from_slice(&(base + corner).to_le_bytes()[..SIZE]);
+        }
     }
 }
 
@@ -322,6 +387,10 @@ impl CapCollector {
     }
 
     pub(crate) fn block(&mut self, cell: BlockPosition, model: u32, fluid: bool) {
+        let faces = &self.caps.models[model as usize];
+        if faces.tops.is_empty() && faces.bottoms.is_empty() {
+            return;
+        }
         let rows = &mut self.rows[usize::from(fluid)];
         if let Some((layer, row)) = rows.last_mut()
             && (*layer, row.z, row.model) == (cell.y, cell.z, model)
@@ -353,7 +422,10 @@ impl CapCollector {
         }
         caps.rows = rows.into_iter().map(|(_, row)| row).collect();
         caps.layers.shrink_to_fit();
-        caps.largest = caps.measure();
+        caps.measure();
         (!caps.rows.is_empty()).then_some(caps)
     }
 }
+
+#[cfg(test)]
+mod tests;

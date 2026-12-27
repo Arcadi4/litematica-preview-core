@@ -2286,13 +2286,16 @@ mod tests {
     #[test]
     fn a_shaded_column_returns_byte_identical_after_its_sources_were_evicted() {
         let pack = crate::meshing::tests::test_pack();
-        let mut session = shader_session(&pack, true, &torch_floor());
+        let mut blocks = torch_floor();
+        blocks.push(([12, 1, 8], "minecraft:stone"));
+        let mut session = shader_session(&pack, true, &blocks);
         let column = (0, 0, 0);
         let idle = session.resident_bytes();
         let [first] = request(&mut session, [column]);
-        // The torch hides its own underside.
-        let caps = first.shaded_caps.as_ref().unwrap().byte_length();
-        let bytes = entry_bytes(first.geometry.len(), first.parts.len()) + caps;
+        let caps = first.shaded_caps.as_ref().unwrap();
+        let cut = caps.expose(0, 0);
+        assert!(!cut.geometry.is_empty());
+        let bytes = entry_bytes(first.geometry.len(), first.parts.len()) + caps.byte_length();
         assert_eq!(session.geometry_bytes(column), bytes);
         let resident = session.resident_bytes();
         session.release(&[column]);
@@ -2307,6 +2310,8 @@ mod tests {
         assert_eq!(session.resident_bytes(), idle);
         let [second] = request(&mut session, [column]);
         assert!(first.geometry == second.geometry);
+        let second_cut = second.shaded_caps.as_ref().unwrap().expose(0, 0);
+        assert_eq!(cut.geometry, second_cut.geometry);
         assert_eq!(session.resident_bytes(), resident);
     }
 
