@@ -434,6 +434,63 @@ fn large_unknown_arrays_lists_and_nested_fields_are_skipped_without_losing_block
     same_preview(&preview(&encoded(&model), &pack), &expected);
 }
 
+#[test]
+fn split_gzip_members_preserve_packed_states_and_skip_book_pages() {
+    use litematica_preview_core::{DecodeFailure, decode_with_options};
+    use nucleation::formats::limits::DecodeLimits;
+
+    let mut build = region(
+        [1, 1, 1],
+        [0; 3],
+        &["minecraft:air", "minecraft:stone"],
+        &[(0, 1)],
+    );
+    let mut tile = triple([0; 3]);
+    build.insert(
+        "TileEntities",
+        NbtList::from(vec![NbtTag::Compound(tile.clone())]),
+    );
+    let pack = fixtures::test_pack();
+    let expected = preview(&encoded(&root(vec![("main", build.clone())])), &pack);
+
+    let mut book = NbtCompound::new();
+    book.insert("id", "minecraft:written_book");
+    book.insert(
+        "pages",
+        NbtList::from(vec![NbtTag::String("x".repeat(32_764)); 3]),
+    );
+    tile.insert("Items", NbtList::from(vec![NbtTag::Compound(book)]));
+    build.insert("TileEntities", NbtList::from(vec![NbtTag::Compound(tile)]));
+    let mut data = raw(&root(vec![("main", build)]));
+    let word = data.windows(11).position(|s| s == b"BlockStates").unwrap() + 11 + 4;
+    let page = data.windows(8).position(|s| s == b"xxxxxxxx").unwrap();
+    // Opaque inventory strings need not be valid Java text.
+    data[page] = 0xff;
+    let mut bytes = gzip(&data[..word + 4]);
+    bytes.extend(gzip(&data[word + 4..page + 100]));
+    bytes.extend(gzip(&data[page + 100..]));
+    same_preview(&preview(&bytes, &pack), &expected);
+
+    for limits in [
+        DecodeLimits {
+            max_decompressed_bytes: data.len() - 1,
+            ..Default::default()
+        },
+        DecodeLimits {
+            max_nbt_string_bytes: 1024,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            decode_with_options(&bytes, &limits, options(), || Ok(())),
+            Err(DecodeFailure::Limit(_))
+        ));
+    }
+    let crc = bytes.len() - 8;
+    bytes[crc] ^= 1;
+    rejected(&bytes, &pack);
+}
+
 fn rejected(bytes: &[u8], pack: &ResourcePackSource) {
     let mut consumed = 0;
     let result = load_chunks(

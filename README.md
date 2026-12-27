@@ -48,6 +48,11 @@ worker window. Call `take_atlas` to upload the atlas before meshing, or let the
 first nonempty batch deliver it. `decode` remains available for callers that
 need a dense schematic. Content decoding uses bounded readers.
 
+For `.litematic` previews, `decode_with_options` and `load_chunks` read one
+NBT document even when it spans multiple gzip members. They skip inventory
+contents and other data that does not affect rendering. Skipped bytes still
+count toward the decompression limit.
+
 ### Region streaming
 
 A `RegionSession` reads a set of Anvil region files lazily and meshes requested
