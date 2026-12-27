@@ -238,6 +238,78 @@ impl<'a> MeshStream<'a> {
 }
 
 #[test]
+fn late_cancellation_preserves_the_emitted_prefix_and_first_use_pixels() {
+    use crate::meshing::{CompactBlocks, tests::test_pack};
+    use nucleation::{BlockState, UniversalSchematic};
+    use std::cell::Cell;
+
+    let mut model = UniversalSchematic::new("retry".into());
+    let stone = BlockState::new("minecraft:stone");
+    // A retry of the first chunk will fill a new worker window.
+    for z in 0..9 {
+        model.set_block(0, 0, z, &stone);
+    }
+    model.set_block(32, 0, 0, &BlockState::new("minecraft:glass"));
+    model.set_block(64, 0, 0, &stone);
+    let current = || Ok(());
+    let source = DecodedSchematic {
+        source: CompactBlocks::from_schematic(model, Some(32), None, false, &current).unwrap(),
+        warnings: Vec::new(),
+    };
+    let pack = test_pack();
+    for take_atlas in [false, true] {
+        let mut stream =
+            MeshStream::new(&source, &pack, &crate::mesh_config(), 3, &current).unwrap();
+        if take_atlas {
+            assert!(!stream.take_atlas().pixels.is_empty());
+        }
+        stream.fill_window(&current).unwrap();
+        for index in 0..2 {
+            // With a queued mesh there are no worker polls: entry, dequeue, then publication.
+            let polls = Cell::new(0);
+            let cancelled = stream.next(&|| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    Err("cancelled".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(cancelled.err().as_deref(), Some("cancelled"));
+            assert!(stream.remesh(index, &current).is_err());
+            if index == 1 {
+                let first = stream.remesh(0, &current).unwrap();
+                assert_eq!(first.chunk_coord, Some((0, 0, 0)));
+                assert!(first.textures.is_empty());
+                assert_eq!(first.info.texture_count, 2);
+            }
+
+            let batch = stream.next(&current).unwrap().unwrap();
+            assert_eq!(batch.chunk_coord, Some((index as i32, 0, 0)));
+            let atlas = index == 0 && !take_atlas;
+            assert_eq!(batch.textures.len(), 1 + usize::from(atlas));
+            if atlas {
+                assert_eq!(batch.textures[0].index, 0);
+                assert!(!batch.textures[0].pixels.is_empty());
+            }
+            let material = batch.textures.last().unwrap();
+            assert_eq!(material.index, index as u32 + 1);
+            assert!(!material.pixels.is_empty());
+            assert!(
+                batch
+                    .parts
+                    .iter()
+                    .any(|p| p.texture_index == material.index)
+            );
+        }
+        let last = stream.next(&current).unwrap().unwrap();
+        assert_eq!(last.chunk_coord, Some((2, 0, 0)));
+        assert!(last.textures.is_empty());
+        assert!(stream.next(&current).unwrap().is_none());
+    }
+}
+
+#[test]
 fn work_windows_expand_for_small_meshes_and_shrink_at_a_detail_boundary() {
     use crate::meshing::{CompactBlocks, tests::test_pack};
     use nucleation::{BlockState, UniversalSchematic};

@@ -339,6 +339,29 @@ fn texture_pixels_are_delivered_on_first_use_only() {
 }
 
 #[test]
+fn a_late_texture_decode_error_leaves_the_atlas_and_earlier_material_for_retry() {
+    let mut packer = packer(f32::INFINITY);
+    let mesh = |stone| {
+        output(
+            MeshLayer::default(),
+            vec![
+                greedy("block/glass", layer(4, 2, 1.0), png(1, 1)),
+                greedy("block/stone", layer(4, 2, 1.0), stone),
+            ],
+            None,
+        )
+    };
+    // Materials pack in path order, so glass has an ID before stone fails.
+    assert!(packer.pack(mesh(b"not a png".to_vec())).is_err());
+    let retry = packer.pack(mesh(png(2, 1))).unwrap();
+    let ids: Vec<_> = retry.textures.iter().map(|texture| texture.index).collect();
+    assert_eq!(ids, [0, 1, 2]);
+    assert_eq!(retry.textures[0].pixels, vec![255; 4 * 4 * 4]);
+    assert_eq!(retry.textures[1].pixels, [8, 16, 24, 255]);
+    assert_eq!(retry.textures[2].pixels, [8, 16, 24, 255].repeat(2));
+}
+
+#[test]
 fn the_atlas_is_published_with_the_first_nonempty_batch() {
     let mut packer = packer(f32::INFINITY);
     let empty = packer
