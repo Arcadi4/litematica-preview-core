@@ -19,6 +19,7 @@ pub(crate) mod atlas;
 pub(crate) mod builder;
 pub(crate) mod font;
 pub(crate) mod light;
+mod partition;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
@@ -1078,6 +1079,15 @@ impl<'a> ChunkMeshes<'a> {
 
     pub(super) fn batch_count(&self) -> usize {
         self.source.chunk_count()
+    }
+
+    /// Bounds of the source cells, not the emitted geometry. A block's
+    /// integer position is its center, and the upper cell limit is exclusive.
+    pub(super) fn chunk_bounds(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
+        let coord = self.source.chunks.get(index)?.0;
+        let (min, max) = chunk_bounds(coord, self.source.chunk_size?);
+        let edge = |value: i64| value as f32 - 0.5;
+        Some((min.map(edge), max.map(edge)))
     }
 
     pub(super) fn atlas_width(&self) -> u32 {

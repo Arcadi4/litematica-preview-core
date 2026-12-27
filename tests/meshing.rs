@@ -634,6 +634,116 @@ fn first_use_textures_are_delivered_once_across_batches() {
     assert_eq!(info.texture_count, 2);
 }
 
+#[test]
+fn remeshing_reuses_texture_ids_and_preserves_the_ordered_window() {
+    use litematica_preview_core::{Liquid, MeshBatch, MeshStream, decode_with_options};
+    use nucleation::formats::limits::DecodeLimits;
+
+    type Draw<'a> = (u32, u32, Option<Liquid>, Vec<[&'a [u8]; 3]>);
+
+    fn draws(batch: &MeshBatch) -> Vec<Draw<'_>> {
+        support::assert_upload_ready(batch);
+        let stride = batch.vertex_stride as usize;
+        let mut draws = Vec::new();
+        for part in &batch.parts {
+            let indices = support::part_indices(batch, part);
+            let mut triangles = Vec::with_capacity(indices.len() / 3);
+            for corners in indices.as_chunks::<3>().0 {
+                let [a, b, c] = corners.map(|index| {
+                    assert!(index < part.vertex_count);
+                    let start = part.vertex_offset + index as usize * stride;
+                    &batch.geometry[start..start + stride]
+                });
+                // Rotate, never reverse: keep winding and every packed attribute,
+                // including the UVs associated with this draw's texture.
+                triangles.push([a, b, c].min([b, c, a]).min([c, a, b]));
+            }
+            // Upstream emits greedy opaque faces from hash maps. Blended
+            // triangles must stay in draw order, even within a single part.
+            if part.alpha_mode == 0 {
+                triangles.sort_unstable();
+            }
+            draws.push((part.texture_index, part.alpha_mode, part.liquid, triangles));
+        }
+        draws
+    }
+
+    let mut blocks: Vec<_> = (0..3)
+        .flat_map(|x| (0..10).map(move |z| (x * 32, 0, z, "minecraft:stone")))
+        .collect();
+    // Multiple planes per direction, including disjoint runs of blocks on
+    // the same plane. Both materials must blend over the water.
+    blocks.push((2, 0, 0, "minecraft:water"));
+    for (x, block) in [(4, "minecraft:ice"), (10, "minecraft:white_stained_glass")] {
+        for z in [0, 1, 4] {
+            blocks.push((x, 0, z, block));
+            blocks.push((x + 2, 2, z, block));
+        }
+    }
+    let data = nucleation::formats::litematic::to_litematic(&schematic(&blocks)).unwrap();
+    let current = || Ok(());
+    let source = decode_with_options(
+        &data,
+        &DecodeLimits::default(),
+        PreviewOptions {
+            chunk_size: Some(32),
+            ..PreviewOptions::default()
+        },
+        current,
+    )
+    .unwrap();
+    let pack = test_pack();
+    let mut stream = MeshStream::new(&source, &pack, &mesh_config(), 3, &current).unwrap();
+    assert_eq!(stream.chunk_bounds(0), Some(([-0.5; 3], [31.5; 3])));
+    assert_eq!(stream.chunk_bounds(3), None);
+    let first = stream.next(&current).unwrap().unwrap();
+    let mut blended = first.parts.iter().filter(|part| part.alpha_mode == 2);
+    assert_eq!(blended.next().unwrap().liquid, Some(Liquid::Water));
+    let repeats: Vec<_> = blended
+        .filter(|part| {
+            first
+                .textures
+                .iter()
+                .any(|texture| texture.index == part.texture_index && texture.repeat)
+        })
+        .collect();
+    assert_eq!(
+        repeats.len(),
+        2,
+        "ice and stained glass both use greedy tiles"
+    );
+    assert_ne!(repeats[0].texture_index, repeats[1].texture_index);
+    assert!(stream.remesh(1, &current).is_err(), "pending, not emitted");
+    assert_eq!(
+        stream
+            .remesh(0, &|| Err("cancelled".into()))
+            .err()
+            .as_deref(),
+        Some("cancelled")
+    );
+    let original = draws(&first);
+    for _ in 0..3 {
+        let rebuilt = stream.remesh(0, &current).unwrap();
+        assert_eq!(rebuilt.chunk_coord, first.chunk_coord);
+        assert_eq!(rebuilt.vertex_stride, first.vertex_stride);
+        assert_eq!(draws(&rebuilt), original);
+        assert_eq!(rebuilt.origin, first.origin);
+        assert_eq!(rebuilt.extent, first.extent);
+        assert!(rebuilt.textures.is_empty());
+        assert_eq!(rebuilt.info.texture_count, first.info.texture_count);
+    }
+    for x in 1..3 {
+        let next = stream.next(&current).unwrap().unwrap();
+        assert_eq!(next.chunk_coord, Some((x, 0, 0)));
+        assert!(next.textures.is_empty());
+    }
+    assert!(stream.next(&current).unwrap().is_none());
+    let last = stream.remesh(2, &current).unwrap();
+    assert_eq!(last.chunk_coord, Some((2, 0, 0)));
+    assert!(last.textures.is_empty());
+    assert!(stream.next(&current).unwrap().is_none());
+}
+
 /// Mesh one schematic with the test pack at the given chunk size.
 fn preview_info(source: &nucleation::UniversalSchematic, chunk_size: Option<u16>) -> PreviewInfo {
     let bytes = nucleation::formats::litematic::to_litematic(source).unwrap();

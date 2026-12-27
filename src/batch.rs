@@ -12,6 +12,8 @@ use crate::shaded_caps::ShadedCaps;
 use crate::shading::{PartClass, SHADER_VERTEX_STRIDE, ShaderLayer};
 use crate::{PreviewInfo, meshing::font};
 
+pub(crate) mod replay;
+
 /// UNORM16x4 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
 /// All multibyte values are little-endian; each part starts on a 4-byte boundary.
 pub const VERTEX_STRIDE: usize = 24;
@@ -305,6 +307,64 @@ impl PreparedMesh {
         }
     }
 
+    /// Storage held before packing. The upload layout omits source attributes,
+    /// unused capacity, material images and the per-mesh copy of the atlas map.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn storage<T>(items: &Vec<T>) -> usize {
+            items.capacity() * size_of::<T>()
+        }
+
+        fn layer(mesh: &MeshLayer) -> usize {
+            storage(&mesh.positions)
+                + storage(&mesh.normals)
+                + storage(&mesh.uvs)
+                + storage(&mesh.colors)
+                + storage(&mesh.indices)
+        }
+
+        fn tagged(layers: &Vec<TaggedLayer>) -> usize {
+            storage(layers) + layers.iter().map(|tag| layer(&tag.layer)).sum::<usize>()
+        }
+
+        let mut bytes = size_of::<Self>();
+        match &self.geometry {
+            PreparedGeometry::Classic(mesh) => {
+                bytes += layer(&mesh.opaque) + layer(&mesh.lava) + layer(&mesh.cutout);
+                bytes += tagged(&mesh.transparent) + storage(&mesh.greedy_materials);
+                for material in &mesh.greedy_materials {
+                    bytes += material.texture_path.capacity() + material.texture_png.capacity();
+                    bytes += layer(&material.opaque) + tagged(&material.transparent);
+                }
+                bytes += storage(&mesh.caps);
+                for cap in &mesh.caps {
+                    bytes += layer(&cap.layer);
+                    if let Some(TextureKey::Block(path)) = &cap.texture {
+                        bytes += path.capacity();
+                    }
+                }
+                let atlas = &mesh.atlas;
+                // Allow for spare buckets and control bytes in the hash table.
+                let entry = size_of::<(String, schematic_mesher::atlas::AtlasRegion)>();
+                bytes += atlas.pixels.capacity() + atlas.regions.capacity() * 2 * entry;
+                bytes += atlas.regions.keys().map(String::capacity).sum::<usize>();
+            }
+            PreparedGeometry::Shaded { parts, caps } => {
+                bytes += storage(parts);
+                for part in parts {
+                    // ShaderLayer trims its vertices and still has float3 positions.
+                    let vertex = size_of::<[f32; 3]>() + crate::shaded_caps::SURFACE_STRIDE;
+                    bytes += part.layer.positions().len() * vertex + storage(&part.layer.indices);
+                    bytes += part.page.as_ref().map_or(0, String::capacity);
+                }
+                if let Some(caps) = caps {
+                    // byte_length counts used rows, models and faces, not growth slack.
+                    bytes += 2 * caps.byte_length();
+                }
+            }
+        }
+        bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn as_classic(&self) -> &ClassicGeometry {
         let PreparedGeometry::Classic(geometry) = &self.geometry else {
@@ -432,6 +492,16 @@ impl BatchPacker {
         mesh: PreparedMesh,
         pack: Option<&ResourcePack>,
     ) -> Result<MeshBatch, String> {
+        self.pack_checked(mesh, pack, &|| Ok(()))
+    }
+
+    /// Publish first-use textures only if packing and the final cancellation check succeed.
+    pub(crate) fn pack_checked(
+        &mut self,
+        mesh: PreparedMesh,
+        pack: Option<&ResourcePack>,
+        current: &dyn Fn() -> Result<(), String>,
+    ) -> Result<MeshBatch, String> {
         let mut stats = PackStats::new();
         // Caps contribute to the box and storage, not the ordinary draw counts.
         let (vertex_count, index_count, part_count) = match &mesh.geometry {
@@ -505,27 +575,31 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if !stats.is_empty()
-            && let Some(atlas) = &mut self.atlas
-            && !atlas.pixels.is_empty()
-        {
-            let pixels = std::mem::take(&mut atlas.pixels);
-            batch.textures.push(Texture {
-                index: 0,
-                width: atlas.width,
-                height: atlas.height,
-                pixels,
-                repeat: false,
-            });
-        }
+        let published = self.textures.len();
         match mesh.geometry {
-            PreparedGeometry::Classic(geometry) => self.pack_classic(&mut batch, geometry, pack)?,
+            PreparedGeometry::Classic(geometry) => self.pack_classic(&mut batch, geometry, pack),
             PreparedGeometry::Shaded { parts, caps } => {
                 batch.shaded_caps = caps.map(|caps| caps.within(min, extent));
-                self.pack_shaded(&mut batch, parts)?;
+                self.pack_shaded(&mut batch, parts)
             }
         }
-        batch.info.texture_count = count(self.textures.len() + 1)?;
+        .and_then(|()| {
+            batch.info.texture_count = count(self.textures.len() + 1)?;
+            current()
+        })
+        .inspect_err(|_| {
+            // IDs start at one and grow consecutively. Only failed batches
+            // that assigned new IDs need to scan the map.
+            if self.textures.len() > published {
+                self.textures
+                    .retain(|_, index| *index as usize <= published);
+            }
+        })?;
+        if !stats.is_empty()
+            && let Some(atlas) = self.atlas.take_if(|atlas| !atlas.pixels.is_empty())
+        {
+            batch.textures.insert(0, atlas);
+        }
         Ok(batch)
     }
 

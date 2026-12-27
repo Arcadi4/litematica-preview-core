@@ -34,6 +34,17 @@ pub struct DecodedSchematic {
 }
 
 impl DecodedSchematic {
+    /// Choose a single chunk edge before opening a preview stream. A 32-block
+    /// source is split into 16-block chunks only for dense, varied builds.
+    /// Existing 16-block sources pass through. Other layouts are unsupported.
+    /// Cancellation leaves the decoded source unchanged.
+    pub fn adapt_for_preview(
+        &mut self,
+        current: impl Fn() -> Result<(), String>,
+    ) -> Result<u16, String> {
+        self.source.adapt_for_preview(&current)
+    }
+
     pub fn block_count(&self) -> i64 {
         self.source.block_count()
     }
