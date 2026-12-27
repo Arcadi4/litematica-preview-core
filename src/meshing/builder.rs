@@ -161,13 +161,24 @@ fn build(params: MeshParams<'_>, column_cuts: bool, caps: bool) -> Result<Prepar
     if config.cull_hidden_faces {
         validate_culler_grid(context)?;
     }
-    let liquids: FxHashMap<_, _> = context
-        .iter()
-        .copied()
-        .filter(|(_, block)| {
-            liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
-        })
-        .collect();
+    // Dry classic builds have no liquid heights to sample. Check the precomputed
+    // state flags instead of parsing every block name and property in the halo.
+    let liquids: FxHashMap<_, _> = if !column_cuts
+        && shading.is_none()
+        && blocks
+            .iter()
+            .all(|&(_, i)| matches!(wet[i as usize], Wet::Dry))
+    {
+        FxHashMap::default()
+    } else {
+        context
+            .iter()
+            .copied()
+            .filter(|(_, block)| {
+                liquid::FluidState::from_block(block).is_some() || liquid::is_waterlogged(block)
+            })
+            .collect()
+    };
     let mut atlas_config = config.clone();
     atlas_config.greedy_meshing = false;
     let source_water = InputBlock::new("minecraft:water").with_property("level", "0");
