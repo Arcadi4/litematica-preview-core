@@ -13,12 +13,17 @@ use quartz_nbt::{NbtCompound, NbtList, NbtTag, io::Flavor};
 use schematic_mesher::BlockPosition;
 
 use crate::meshing::{CompactBlocks, CompactBlocksBuilder, PaletteEntry};
+use crate::parallel::BATCH_BLOCKS;
 use crate::sign_text::{self, SignText};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 /// Checkpoint packed input every 4 MiB. The 64 KiB reader buffer avoids an IPC
 /// acknowledgement for every fill.
 const CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
+// A group of 64 indices occupies exactly `bits` NBT longs at any width.
+// The palette length comes from a positive signed 32-bit NBT list count.
+const GROUP: usize = 64;
+const MAX_GROUP_BYTES: usize = i32::BITS as usize * 8;
 /// A sign board holds four lines; rows past this are not read into the board.
 const SIGN_LINES: usize = 4;
 /// NBT retained for one block entity's sign boards. Larger component trees are
@@ -74,7 +79,6 @@ struct Regions {
 struct PreparedRegion {
     min: Position,
     width: usize,
-    length: usize,
     plane: usize,
     volume: usize,
     bits: u32,
@@ -953,17 +957,22 @@ pub(super) fn read(
                 .ok_or("overlapping packed spans")?,
         )?;
         builder.set_source_rank(region.source);
-        if let Some(count) = thread_count {
-            visit_parallel(
+        let packed = Packed::new(&region);
+        // One task needs no worker. Preserve the parallel head-before-sign
+        // insertion order even for a small region containing both.
+        if let Some(count) = thread_count
+            && (region.volume > BATCH_BLOCKS
+                || !region.heads.is_empty() && !region.signs.is_empty())
+        {
+            packed.visit_parallel(
                 &mut input,
-                &region,
                 &mut builder,
                 usize::from(count),
                 speed_first,
                 current,
             )?;
         } else {
-            visit(&mut input, &region, &mut builder, current)?;
+            packed.visit(&mut input, &mut builder)?;
         }
     }
     input.finish()?;
@@ -1068,7 +1077,6 @@ fn prepare(
         prepared.push(PreparedRegion {
             min,
             width,
-            length,
             plane: width
                 .checked_mul(length)
                 .ok_or("region plane size overflow")?,
@@ -1088,155 +1096,247 @@ fn prepare(
     Ok(prepared)
 }
 
-fn visit<F: Fn() -> Result<(), String>>(
-    input: &mut Input<'_, F>,
-    region: &PreparedRegion,
-    builder: &mut CompactBlocksBuilder,
-    current: &F,
-) -> Result<(), String> {
-    let mut word = 0u64;
-    let mut remaining = 0u32;
-    let mask = 1u64.checked_shl(region.bits).unwrap_or(0).wrapping_sub(1);
-    for index in 0..region.volume {
-        if index % BUFFER_SIZE == 0 {
-            current()?;
-        }
-        let value = if remaining >= region.bits {
-            let value = word;
-            word = word.checked_shr(region.bits).unwrap_or(0);
-            remaining -= region.bits;
-            value
-        } else {
-            let next = u64::from_be_bytes(input.number()?);
-            let value = word | (next << remaining);
-            let used = region.bits - remaining;
-            word = next.checked_shr(used).unwrap_or(0);
-            remaining = 64 - used;
-            value
-        };
-        let palette_index = (value & mask) as usize;
-        let state = region
-            .palette
-            .get(palette_index)
-            .ok_or("packed block palette index out of range")?;
-        if state.name == "minecraft:air" && state.properties.is_empty() {
-            continue;
-        }
-        let position = BlockPosition::new(
-            region.min.0 + (index % region.width) as i32,
-            region.min.1 + (index / region.plane) as i32,
-            region.min.2 + ((index / region.width) % region.length) as i32,
-        );
-        if !region.heads.is_empty()
-            && player_heads::is_player_head(&state.name)
-            && let Some(profile) = region.heads.get(&(position.x, position.y, position.z))
-        {
-            builder.push_head(position, state, profile, true)?;
-            continue;
-        }
-        if !region.signs.is_empty()
-            && sign_text::is_sign(&state.name)
-            && let Some(text) = region.signs.get(&(position.x, position.y, position.z))
-        {
-            builder.push_sign(position, state, text, true)?;
-            continue;
-        }
-        builder.push_block(position, &region.mapping[palette_index])?;
-    }
-    Ok(())
+struct Packed<'a> {
+    region: &'a PreparedRegion,
+    air: Option<usize>,
+    air_group: [u8; MAX_GROUP_BYTES],
 }
 
-fn visit_parallel<F: Fn() -> Result<(), String>>(
-    input: &mut Input<'_, F>,
-    region: &PreparedRegion,
-    builder: &mut CompactBlocksBuilder,
-    workers: usize,
-    speed_first: bool,
-    current: &F,
-) -> Result<(), String> {
-    // Batches begin on a 64-bit boundary (BATCH_BLOCKS is divisible by 64).
-    // Only the last batch may end inside a word; every packed word is read once.
-    let jobs = (0..region.volume)
-        .step_by(crate::parallel::BATCH_BLOCKS)
-        .map(|start| {
-            let count = (region.volume - start).min(crate::parallel::BATCH_BLOCKS);
-            let word_count = (count * region.bits as usize).div_ceil(64);
-            let mut words = Vec::new();
-            words
-                .try_reserve_exact(word_count)
-                .map_err(|e| e.to_string())?;
-            for _ in 0..word_count {
-                words.push(u64::from_be_bytes(input.number()?));
+enum Block<'a> {
+    Plain(u32),
+    Head(&'a BlockState, &'a PlayerProfile),
+    Sign(&'a BlockState, &'a SignText),
+}
+
+impl<'a> Packed<'a> {
+    fn new(region: &'a PreparedRegion) -> Self {
+        let air = region
+            .palette
+            .iter()
+            .position(|state| state.name == "minecraft:air" && state.properties.is_empty());
+        let mut air_group = [0; MAX_GROUP_BYTES];
+        if let Some(index) = air.filter(|&index| index != 0) {
+            // Fill enough bits for a whole word starting at any phase of
+            // the repeating index. NBT longs are big-endian, indices low first.
+            let mut repeated = index as u128;
+            let mut filled = region.bits;
+            while filled < 128 {
+                repeated |= repeated << filled;
+                filled *= 2;
             }
-            Ok((start, count, words))
+            let (words, _) = air_group.as_chunks_mut::<8>();
+            for (i, word) in words[..region.bits as usize].iter_mut().enumerate() {
+                let phase = i * 64 % region.bits as usize;
+                *word = ((repeated >> phase) as u64).to_be_bytes();
+            }
+        }
+        Self {
+            region,
+            air,
+            air_group,
+        }
+    }
+
+    /// Visit at most one task of non-air groups. Empty space costs a byte
+    /// comparison, not a job, a decoded vector or a callback per cell.
+    fn groups<F: Fn() -> Result<(), String>>(
+        &self,
+        input: &mut Input<'_, F>,
+        start: &mut usize,
+        mut emit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut scratch = [0; MAX_GROUP_BYTES];
+        let mut active = 0;
+        let region = self.region;
+        while *start < region.volume && active < BATCH_BLOCKS {
+            if (*start).is_multiple_of(BUFFER_SIZE) {
+                (input.current)()?;
+            }
+            let count = (region.volume - *start).min(GROUP);
+            let len = (count * region.bits as usize).div_ceil(64) * 8;
+            input.poll()?;
+            let available = input.reader.fill_buf().map_err(|e| e.to_string())?;
+            let buffered = available.len() >= len;
+            let bytes = if buffered {
+                &available[..len]
+            } else {
+                // Only a group straddling a reader boundary needs a copy.
+                input
+                    .reader
+                    .read_exact(&mut scratch[..len])
+                    .map_err(|e| e.to_string())?;
+                &scratch[..len]
+            };
+            if self.air.is_none() || bytes != &self.air_group[..len] {
+                emit(*start, bytes)?;
+                active += count;
+            }
+            if buffered {
+                input.reader.consume(len);
+            }
+            input.advance(len)?;
+            *start += count;
+            // Parallel insertion groups heads before signs within each
+            // original source window. Never combine those windows if mixed.
+            if (*start).is_multiple_of(BATCH_BLOCKS)
+                && !region.heads.is_empty()
+                && !region.signs.is_empty()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn unpack(
+        &self,
+        start: usize,
+        bytes: &[u8],
+        mut emit: impl FnMut(BlockPosition, Block<'a>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let region = self.region;
+        let bits = region.bits;
+        let mask = (1u64 << bits) - 1;
+        let mut words = bytes.as_chunks::<8>().0.iter();
+        let mut word = 0u64;
+        let mut remaining = 0u32;
+        let count = (region.volume - start).min(GROUP);
+        for index in start..start + count {
+            let value = if remaining >= bits {
+                let value = word;
+                word >>= bits;
+                remaining -= bits;
+                value
+            } else {
+                let next = u64::from_be_bytes(*words.next().ok_or("truncated packed group")?);
+                let value = word | (next << remaining);
+                let used = bits - remaining;
+                word = next >> used;
+                remaining = 64 - used;
+                value
+            };
+            let id = (value & mask) as usize;
+            if Some(id) == self.air {
+                continue;
+            }
+            let state = region
+                .palette
+                .get(id)
+                .ok_or("packed block palette index out of range")?;
+            let plane_index = index % region.plane;
+            let position = BlockPosition::new(
+                region.min.0 + (plane_index % region.width) as i32,
+                region.min.1 + (index / region.plane) as i32,
+                region.min.2 + (plane_index / region.width) as i32,
+            );
+            let block = if !region.heads.is_empty()
+                && player_heads::is_player_head(&state.name)
+                && let Some(profile) = region.heads.get(&(position.x, position.y, position.z))
+            {
+                Block::Head(state, profile)
+            } else if !region.signs.is_empty()
+                && sign_text::is_sign(&state.name)
+                && let Some(text) = region.signs.get(&(position.x, position.y, position.z))
+            {
+                Block::Sign(state, text)
+            } else {
+                Block::Plain(id as u32)
+            };
+            emit(position, block)?;
+        }
+        Ok(())
+    }
+
+    fn visit<F: Fn() -> Result<(), String>>(
+        &self,
+        input: &mut Input<'_, F>,
+        builder: &mut CompactBlocksBuilder,
+    ) -> Result<(), String> {
+        let mut start = 0;
+        while start < self.region.volume {
+            self.groups(input, &mut start, |offset, bytes| {
+                self.unpack(offset, bytes, |position, block| match block {
+                    Block::Plain(id) => {
+                        builder.push_block(position, &self.region.mapping[id as usize])
+                    }
+                    Block::Head(state, profile) => {
+                        builder.push_head(position, state, profile, true)
+                    }
+                    Block::Sign(state, text) => builder.push_sign(position, state, text, true),
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    fn visit_parallel<F: Fn() -> Result<(), String>>(
+        &self,
+        input: &mut Input<'_, F>,
+        builder: &mut CompactBlocksBuilder,
+        workers: usize,
+        speed_first: bool,
+        current: &F,
+    ) -> Result<(), String> {
+        let mut start = 0;
+        let group_bytes = self.region.bits as usize * 8;
+        let jobs = std::iter::from_fn(|| {
+            if start == self.region.volume {
+                return None;
+            }
+            let mut offsets = Vec::new();
+            let mut packed = Vec::new();
+            let result = self.groups(input, &mut start, |offset, bytes| {
+                if offsets.is_empty() {
+                    offsets
+                        .try_reserve_exact(BATCH_BLOCKS / GROUP)
+                        .map_err(|e| e.to_string())?;
+                    packed
+                        .try_reserve_exact(BATCH_BLOCKS / GROUP * group_bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+                offsets.push(offset);
+                packed.extend_from_slice(bytes);
+                Ok(())
+            });
+            Some(result.map(|()| (offsets, packed)))
         });
-    crate::parallel::ordered(
-        jobs,
-        workers,
-        speed_first,
-        |(start, count, words), cancelled| {
-            let mask = 1u64.checked_shl(region.bits).unwrap_or(0).wrapping_sub(1);
-            let mut blocks = Vec::new();
-            blocks.try_reserve_exact(count).map_err(|e| e.to_string())?;
-            let mut heads = Vec::new();
-            let mut signs = Vec::new();
-            for offset in 0..count {
-                if offset % 1024 == 0 {
+        crate::parallel::ordered(
+            jobs,
+            workers.min(self.region.volume.div_ceil(BATCH_BLOCKS)),
+            speed_first,
+            |(offsets, packed), cancelled| {
+                let mut blocks = Vec::new();
+                blocks
+                    .try_reserve_exact(offsets.len() * GROUP)
+                    .map_err(|e| e.to_string())?;
+                let mut heads = Vec::new();
+                let mut signs = Vec::new();
+                for (offset, bytes) in offsets.into_iter().zip(packed.chunks(group_bytes)) {
                     crate::parallel::check_cancelled(cancelled)?;
+                    self.unpack(offset, bytes, |position, block| {
+                        match block {
+                            Block::Plain(id) => blocks.push((position, id)),
+                            Block::Head(state, profile) => heads.push((position, state, profile)),
+                            Block::Sign(state, text) => signs.push((position, state, text)),
+                        }
+                        Ok(())
+                    })?;
                 }
-                let bit = offset * region.bits as usize;
-                let word = bit / 64;
-                let shift = bit % 64;
-                let mut value = words[word] >> shift;
-                if shift + region.bits as usize > 64 {
-                    value |= words[word + 1] << (64 - shift);
+                Ok((blocks, heads, signs))
+            },
+            |(blocks, heads, signs)| {
+                for (position, id) in blocks {
+                    builder.push_block(position, &self.region.mapping[id as usize])?;
                 }
-                let palette_index = (value & mask) as usize;
-                let state = region
-                    .palette
-                    .get(palette_index)
-                    .ok_or("packed block palette index out of range")?;
-                if state.name == "minecraft:air" && state.properties.is_empty() {
-                    continue;
+                for (position, state, profile) in heads {
+                    builder.push_head(position, state, profile, true)?;
                 }
-                let index = start + offset;
-                let position = BlockPosition::new(
-                    region.min.0 + (index % region.width) as i32,
-                    region.min.1 + (index / region.plane) as i32,
-                    region.min.2 + ((index / region.width) % region.length) as i32,
-                );
-                let palette_index = u32::try_from(palette_index)
-                    .map_err(|_| "packed block palette index exceeds u32")?;
-                if !region.heads.is_empty()
-                    && player_heads::is_player_head(&state.name)
-                    && let Some(profile) = region.heads.get(&(position.x, position.y, position.z))
-                {
-                    heads.push((position, state.clone(), profile.clone()));
-                    continue;
+                for (position, state, text) in signs {
+                    builder.push_sign(position, state, text, true)?;
                 }
-                if !region.signs.is_empty()
-                    && sign_text::is_sign(&state.name)
-                    && let Some(text) = region.signs.get(&(position.x, position.y, position.z))
-                {
-                    signs.push((position, state.clone(), text.clone()));
-                    continue;
-                }
-                blocks.push((position, palette_index));
-            }
-            Ok((blocks, heads, signs))
-        },
-        |(blocks, heads, signs)| {
-            for (position, palette_index) in blocks {
-                builder.push_block(position, &region.mapping[palette_index as usize])?;
-            }
-            for (position, state, profile) in heads {
-                builder.push_head(position, &state, &profile, true)?;
-            }
-            for (position, state, text) in signs {
-                builder.push_sign(position, &state, &text, true)?;
-            }
-            Ok(())
-        },
-        current,
-    )
+                Ok(())
+            },
+            current,
+        )
+    }
 }
