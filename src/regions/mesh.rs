@@ -1,5 +1,7 @@
 //! Bridge one region mesh chunk to the mesher's shared-atlas path.
 
+use std::sync::Arc;
+
 use nucleation::meshing::{MeshConfig, ResourcePackSource};
 use schematic_mesher::resolver::ModelResolver;
 use schematic_mesher::{BlockPosition, BoundingBox, InputBlock};
@@ -7,8 +9,12 @@ use schematic_mesher::{BlockPosition, BoundingBox, InputBlock};
 use crate::batch::PreparedMesh;
 use crate::meshing::{
     self, EntityInstance,
-    builder::{self, MeshParams, Wet},
+    builder::{self, MeshParams, Shading, StateMesher, StateShading, Wet},
+    light::{self, Light, LightCell, LightGrid, Sky},
 };
+use crate::shading::{BlockRule, ShaderRules};
+
+use super::chunk::DecodedChunk;
 
 /// Everything one mesh chunk contributes. Positions are absolute world blocks.
 pub(crate) struct MeshChunkView<'a> {
@@ -24,6 +30,102 @@ pub(crate) struct MeshChunkView<'a> {
     pub coord: (i32, i32, i32),
     pub column_cuts: bool,
     pub caps: bool,
+    /// Emits shader attributes, and then no greedy textures.
+    pub shading: Option<&'a Shading<'a>>,
+}
+
+/// What shader attributes need to know about a session's palette.
+pub(crate) struct SessionShading {
+    rules: Arc<dyn ShaderRules>,
+    water: BlockRule,
+    /// One entry per palette state, in palette order.
+    states: Vec<StateShading>,
+}
+
+impl SessionShading {
+    pub(crate) fn new(rules: Arc<dyn ShaderRules>) -> Self {
+        Self {
+            water: rules.block("minecraft:water", &[("level", "0")]),
+            rules,
+            states: Vec::new(),
+        }
+    }
+
+    /// Adds the palette states that follow the known ones and returns a warning
+    /// for each the mesher cannot draw. A missing model keeps its emission
+    /// and water but cannot hide neighbouring faces or block their light.
+    pub(crate) fn extend(
+        &mut self,
+        pack: &ResourcePackSource,
+        atlas: &crate::PackAtlas,
+        config: &MeshConfig,
+        blocks: &[InputBlock],
+        wet: &[Wet],
+    ) -> Result<Vec<String>, String> {
+        let config = meshing::mesher_config(config);
+        let (pack, shared_atlas) = (pack.pack(), atlas.atlas());
+        let rules = &*self.rules;
+        let mesher = || StateMesher::new(pack, &config, shared_atlas, true);
+        let added: Vec<_> = blocks.iter().zip(wet).collect();
+        let shaded = crate::parallel::shard_map(
+            &added,
+            &mesher,
+            |state, &(block, wet)| -> Result<_, String> {
+                let error = match state.shading(block, wet, rules) {
+                    Ok(shading) => return Ok((shading, None)),
+                    Err(error) => error,
+                };
+                // The failed build may have consumed the mesher's atlas copy.
+                *state = mesher();
+                // Use the non-occluding, emission-preserving model fallback.
+                let shading = state.shading(block, &Wet::Fluid, rules)?;
+                let warning = format!(
+                    "Block state {} could not be meshed and is not shown: {error}",
+                    block.name
+                );
+                Ok((shading, Some(warning)))
+            },
+        )?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        let mut warnings = Vec::new();
+        for (state, warning) in shaded {
+            self.states.push(state);
+            warnings.extend(warning);
+        }
+        Ok(warnings)
+    }
+
+    pub(crate) fn cell(&self, state: u32) -> LightCell {
+        self.states[state as usize].light
+    }
+
+    /// Light around the cells a chunk draws. `columns` holds every decoded
+    /// source column within [`light::REACH`] of them; one left out counts as air.
+    /// Nothing else decides the result, so neighbouring chunks agree at their
+    /// border whichever is meshed first.
+    pub(crate) fn light<'c>(
+        &self,
+        columns: impl Iterator<Item = ((i32, i32), &'c DecodedChunk)>,
+        sky: &impl Sky,
+        blocks: &[(BlockPosition, u32)],
+        entities: &[EntityInstance],
+    ) -> Light<'static> {
+        let (min, max) = light::volume(blocks, entities);
+        let (low, high) = (min.map(i64::from), max.map(i64::from));
+        let cells = columns
+            .flat_map(|(chunk, decoded)| decoded.cells_in(chunk, low, high))
+            .map(|(position, state)| (position, self.cell(state)));
+        Light::Grid(LightGrid::flood(min, max, cells, sky))
+    }
+
+    pub(crate) fn with_light<'a>(&'a self, light: &'a Light<'a>) -> Shading<'a> {
+        Shading {
+            states: &self.states,
+            water: self.water,
+            light,
+        }
+    }
 }
 
 /// Per-palette-state greedy and liquid classification, one pass per state.
@@ -70,11 +172,12 @@ pub(crate) fn mesh_chunk(
         bounds,
         alias_missing_refs: true,
         font: atlas.font.as_ref(),
+        shading: view.shading,
     };
     let mut prepared = if view.column_cuts {
         builder::mesh_columns(params, view.caps)?
     } else {
-        builder::mesh(params)?
+        builder::mesh(params, false)?
     };
     prepared.chunk_coord = Some(coord);
     Ok(prepared)
@@ -140,6 +243,7 @@ mod tests {
                 coord: (0, 0, 0),
                 column_cuts: true,
                 caps: true,
+                shading: None,
             },
         )
         .unwrap();
@@ -236,6 +340,7 @@ mod tests {
                 coord: (0, 0, 0),
                 column_cuts: false,
                 caps: false,
+                shading: None,
             },
         )
         .unwrap();

@@ -8,7 +8,8 @@ package root; there is no workspace and no app code.
 - `src/`: bounded readers (`decode.rs`, `litematic.rs`, `litematic_stream.rs`,
   `mca.rs`, `schematic.rs`, `structure_nbt.rs`, `bounded_nbt.rs`), region
   sessions (`regions/`), meshing
-  (`meshing.rs`, `meshing/atlas.rs`, `meshing/builder.rs`), worker fan-out
+  (`meshing.rs`, `meshing/atlas.rs`, `meshing/builder.rs`, `meshing/light.rs`),
+  the shader vertex layout (`shading.rs`), worker fan-out
   (`parallel.rs`), upload-ready batch preparation (`batch.rs`), and the chunked
   public API (`stream.rs`, `lib.rs`).
 - `tests/`: five integration suites plus `inspect_memory.rs`, an opt-in ignored
@@ -46,11 +47,30 @@ There is no Node.js tooling; every task is a cargo command.
   into the block records: one record per cell would stack every entity sharing
   a block and lose their spacing. Each instance is built alone from its cell and
   translated, so entity counts and off-grid positions both survive.
-- `MeshStream` guarantees compact 24-byte vertices. `load_chunks` uses the same
-  packer but preserves positions as float3 in 28-byte vertices when actual
+- `MeshStream::new` guarantees compact 24-byte vertices. `load_chunks` uses the
+  same packer but preserves positions as float3 in 28-byte vertices when actual
   geometry spans more than 256 blocks along any axis. Consumers use
   `vertex_stride`; origin/extent always describe actual geometry, even when
   the float layout needs an identity shader transform.
+- Shader rules (`MeshStream::with_rules`, `RegionSessionOptions::rules`) switch
+  every batch to 44-byte vertices without greedy textures; only font
+  pages join atlas zero. Rules are asked per palette state, never per block.
+  Output without rules must stay byte-identical.
+- Faces that sample the atlas cannot merge, so `src/shaded_caps.rs` keeps the
+  hidden tops and bottoms of a shaded batch as rows of blocks and writes only
+  the layers a cut exposes. Never emit all of them as geometry: they would
+  more than double a batch of shallow terrain, and grow with its depth.
+- A shaded face against a full block that occludes in the game's registry is
+  hidden even when that block's textures have holes, as on grass blocks. The
+  mesher's culler keeps such faces, which without a pack only a cut can show.
+  Here they would be black, because no light reaches them.
+- Shader light is flooded from source blocks per mesh chunk. Never read saved
+  `BlockLight`/`SkyLight`: schematics have none, and streams and sessions must
+  agree. Each grid reaches `light::REACH` cells past the drawn ones, so
+  neighbours match at their border. A session may read only decoded source
+  columns, never residency, and must flood before trimming the column LRU. A
+  missing column is air. The one-block halo already loads every column in reach
+  because mesh chunks span whole source columns and `REACH` is below 16.
 - Texture IDs are stream-wide; publish RGBA pixels only on first use and retain
   identity rather than image bytes. Atlas zero clamps without mipmaps; greedy
   textures repeat and can generate mipmaps.
@@ -98,10 +118,10 @@ There is no Node.js tooling; every task is a cargo command.
   one quad per edge cell (front and back for fluids) and tagged with
   `CutSide`/`CutGroup`. Hosts hide a cell when the resident neighbour has the
   same group on the opposite side.
-  With `caps` enabled, cap parts follow ordinary parts. Their layer ranges
-  cover only hidden tops. Bounds and resident bytes include them, but geometry
-  counts do not. Water and lava never share parts with dry geometry.
-  Hosts draw exposed liquid caps before ordinary parts and dry caps last, as
-  `MeshBatch::draws` does.
+  With `caps` enabled and no shader rules, cap parts follow ordinary parts.
+  Their layer ranges cover only hidden tops. Bounds and resident bytes include
+  them, but geometry counts do not. Water and lava never share parts with dry
+  geometry. Hosts draw exposed liquid caps before ordinary parts and dry caps
+  last, as `MeshBatch::draws` does.
 - `panic = "unwind"` is required: hosts recover from a panic in this crate, so a
   malformed schematic must not terminate their process or poison a cached pack.

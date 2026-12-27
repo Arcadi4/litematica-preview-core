@@ -8,6 +8,7 @@ use nucleation::meshing::player_heads::{self, PlayerProfile};
 use nucleation::{BlockState, Entity};
 use schematic_mesher::{BlockPosition, InputBlock};
 
+use crate::meshing::light::{LightCell, SkyTile};
 use crate::meshing::{self, EntityInstance};
 use crate::sign_text::{self, SignText};
 
@@ -56,7 +57,77 @@ pub(crate) struct DecodedChunk {
     pub sections: HashMap<i32, Box<[u16; SECTION_CELLS]>>,
     pub entities: Vec<EntityInstance>,
     pub block_entities: Vec<BlockPosition>,
-    pub bytes: usize,
+    /// Built on the first shaded read, after the palette has been resolved.
+    pub sky: Option<Box<SkyTile>>,
+}
+
+impl DecodedChunk {
+    pub(crate) fn bytes(&self) -> usize {
+        self.sections.len() * SECTION_CELLS * 2
+            + std::mem::size_of_val(self.entities.as_slice())
+            + std::mem::size_of_val(self.block_entities.as_slice())
+            + self.sky.as_deref().map_or(0, std::mem::size_of_val)
+            + 64
+    }
+
+    /// Include all sections, even those above the current light grid. Return
+    /// only the additional bytes retained by this call.
+    pub(crate) fn cache_sky(&mut self, light: impl Fn(u32) -> LightCell) -> usize {
+        if self.sky.is_some() || self.sections.is_empty() {
+            return 0;
+        }
+        let mut sky: Box<SkyTile> = Box::new([None; 256]);
+        for (&section, cells) in &self.sections {
+            for (offset, layer) in cells.as_chunks::<256>().0.iter().enumerate() {
+                let y = section * 16 + offset as i32;
+                for (top, &index) in sky.iter_mut().zip(layer) {
+                    if index != AIR_INDEX {
+                        *top = (*top).max(light(u32::from(index)).sky_top(y));
+                    }
+                }
+            }
+        }
+        self.sky = Some(sky);
+        std::mem::size_of::<SkyTile>()
+    }
+
+    /// The occupied cells with `min <= position < max` and their palette
+    /// indices, in runs along x. `chunk` is this column's own coordinate.
+    pub(crate) fn cells_in(
+        &self,
+        chunk: (i32, i32),
+        min: [i64; 3],
+        max: [i64; 3],
+    ) -> impl Iterator<Item = (BlockPosition, u32)> {
+        let overlap = move |axis: usize, origin: i64| {
+            let offset = |bound: i64| (bound - origin).clamp(0, 16) as usize;
+            offset(min[axis])..offset(max[axis])
+        };
+        let origin_x = i64::from(chunk.0) * 16;
+        let origin_z = i64::from(chunk.1) * 16;
+        let (xs, zs) = (overlap(0, origin_x), overlap(2, origin_z));
+        self.sections.iter().flat_map(move |(&section_y, cells)| {
+            let (xs, zs) = (xs.clone(), zs.clone());
+            let origin_y = i64::from(section_y) * 16;
+            overlap(1, origin_y).flat_map(move |y| {
+                let xs = xs.clone();
+                zs.clone().flat_map(move |z| {
+                    let row = (y * 16 + z) * 16;
+                    xs.clone().filter_map(move |x| {
+                        let index = cells[row + x];
+                        (index != AIR_INDEX).then(|| {
+                            let position = BlockPosition::new(
+                                (origin_x + x as i64) as i32,
+                                (origin_y + y as i64) as i32,
+                                (origin_z + z as i64) as i32,
+                            );
+                            (position, u32::from(index))
+                        })
+                    })
+                })
+            })
+        })
+    }
 }
 
 pub(crate) struct HeadOverride {
@@ -255,15 +326,11 @@ pub(crate) fn decode_chunk(
         .iter()
         .map(|entity| BlockPosition::new(entity.position.0, entity.position.1, entity.position.2))
         .collect();
-    let bytes = sections.len() * SECTION_CELLS * 2
-        + entities.len() * std::mem::size_of::<EntityInstance>()
-        + block_entities.len() * std::mem::size_of::<BlockPosition>()
-        + 64;
     Ok(DecodedChunk {
         sections,
         entities,
         block_entities,
-        bytes,
+        sky: None,
     })
 }
 
@@ -359,6 +426,34 @@ mod tests {
         assert_eq!(cells[0], 1);
         assert_eq!(cells[255], 1);
         assert_eq!(cells.iter().filter(|&&cell| cell != AIR_INDEX).count(), 2);
-        assert_eq!(decoded.bytes, SECTION_CELLS * 2 + 64);
+        assert_eq!(decoded.bytes(), SECTION_CELLS * 2 + 64);
+    }
+
+    #[test]
+    fn sky_is_cached_once_across_negative_and_positive_sections() {
+        use crate::meshing::light::light_cell;
+
+        let stone = light_cell(&InputBlock::new("minecraft:stone"));
+        let slab =
+            light_cell(&InputBlock::new("minecraft:oak_slab").with_property("type", "bottom"));
+        let mut below = Box::new([AIR_INDEX; SECTION_CELLS]);
+        below[255] = 1;
+        below[1] = 1;
+        let mut above = Box::new([AIR_INDEX; SECTION_CELLS]);
+        above[1] = 2;
+        let mut decoded = DecodedChunk {
+            sections: HashMap::from([(-1, below), (10, above)]),
+            entities: Vec::new(),
+            block_entities: Vec::new(),
+            sky: None,
+        };
+        let before = decoded.bytes();
+        let added = decoded.cache_sky(|index| if index == 1 { stone } else { slab });
+        assert_eq!(decoded.bytes() - before, added);
+        assert_eq!(decoded.cache_sky(|_| panic!("rescanned the column")), 0);
+        let sky = decoded.sky.as_deref().unwrap();
+        assert_eq!(sky[255], Some(-16));
+        assert_eq!(sky[1], Some(159));
+        assert_eq!(sky[16], None);
     }
 }
