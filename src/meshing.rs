@@ -19,6 +19,7 @@ pub(crate) mod atlas;
 pub(crate) mod builder;
 pub(crate) mod font;
 pub(crate) mod light;
+mod partition;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
