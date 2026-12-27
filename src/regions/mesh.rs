@@ -52,8 +52,8 @@ impl SessionShading {
     }
 
     /// Adds the palette states that follow the known ones and returns a warning
-    /// for each the mesher cannot draw. Such a state keeps its light and its
-    /// water but shows no model, so it cannot blank every chunk of the session.
+    /// for each the mesher cannot draw. A missing model keeps its emission
+    /// and water but cannot hide neighbouring faces or block their light.
     pub(crate) fn extend(
         &mut self,
         pack: &ResourcePackSource,
@@ -77,7 +77,7 @@ impl SessionShading {
                 };
                 // The failed build may have consumed the mesher's atlas copy.
                 *state = mesher();
-                // Fluids have no model quads, whatever the block is.
+                // Use the non-occluding, emission-preserving model fallback.
                 let shading = state.shading(block, &Wet::Fluid, rules)?;
                 let warning = format!(
                     "Block state {} could not be meshed and is not shown: {error}",

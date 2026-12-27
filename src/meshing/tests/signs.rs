@@ -172,6 +172,7 @@ fn collect_boards(fixtures: &[Fixture], meshes: super::super::ChunkMeshes<'_>) -
     let mut boards = vec![Board::default(); fixtures.len()];
     for mesh in meshes {
         let mesh = mesh.unwrap();
+        let mesh = mesh.as_classic();
         let font = mesh.atlas.get_region(super::super::sign_board::FONT_TILE);
         for (layer, texture_index, _) in mesh.layers() {
             let font_sheet = texture_index != 0
@@ -595,7 +596,7 @@ fn unicode_board_text_samples_clamped_cutout_pixels_outside_the_atlas() {
     let mut glyphs = 0;
     for mesh in meshes {
         let mesh = mesh.unwrap();
-        for key in mesh.atlas.regions.keys() {
+        for key in mesh.as_classic().atlas.regions.keys() {
             assert!(
                 !key.starts_with("_font/unifont/"),
                 "a Unicode page reached the shared atlas: {key}"
@@ -657,6 +658,7 @@ fn missing_pack_font_samples_the_unifont_a_crossbar() {
     .unwrap()
     .unwrap();
     let material = mesh
+        .as_classic()
         .greedy_materials
         .iter()
         .find(|m| m.texture_path == "_font/unifont/00")

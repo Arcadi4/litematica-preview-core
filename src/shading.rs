@@ -1,6 +1,9 @@
 //! The opt-in vertex layout for shader packs and the rules that fill it.
 
-use schematic_mesher::{BlockPosition, MeshLayer};
+use schematic_mesher::BlockPosition;
+
+use crate::batch::{encode_material, unorm8};
+use crate::shaded_caps::SURFACE_STRIDE;
 
 /// Bytes per vertex of a batch meshed with [`ShaderRules`], little-endian:
 ///
@@ -75,21 +78,47 @@ pub enum PartClass {
     Entity,
 }
 
-/// A mesh layer with one entry of every shader attribute per vertex.
+/// Only position needs the final batch bounds before it can be encoded.
 #[derive(Default)]
 pub(crate) struct ShaderLayer {
-    pub(crate) mesh: MeshLayer,
-    pub(crate) attributes: Attributes,
+    vertices: Vec<ShaderVertex>,
+    pub(crate) indices: Vec<u32>,
 }
 
-/// Bytes 24..44 of the shader layout, already quantized.
-#[derive(Default)]
-pub(crate) struct Attributes {
-    light: Vec<[u8; 4]>,
-    tangents: Vec<[i8; 4]>,
-    mid_uvs: Vec<[u16; 2]>,
-    mid_blocks: Vec<[i8; 4]>,
-    ids: Vec<i32>,
+struct ShaderVertex {
+    position: [f32; 3],
+    surface: [u8; SURFACE_STRIDE],
+}
+
+impl ShaderLayer {
+    pub(crate) fn push_quad(
+        &mut self,
+        positions: &[[f32; 3]; 4],
+        surfaces: [[u8; SURFACE_STRIDE]; 4],
+        pattern: &[u32; 6],
+    ) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend(
+            positions
+                .iter()
+                .zip(surfaces)
+                .map(|(&position, surface)| ShaderVertex { position, surface }),
+        );
+        self.indices.extend(pattern.map(|corner| base + corner));
+    }
+
+    pub(crate) fn positions(&self) -> impl ExactSizeIterator<Item = &[f32; 3]> {
+        self.vertices.iter().map(|vertex| &vertex.position)
+    }
+
+    pub(crate) fn surface(&self, index: usize) -> &[u8; SURFACE_STRIDE] {
+        &self.vertices[index].surface
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.vertices.shrink_to_fit();
+        self.indices.shrink_to_fit();
+    }
 }
 
 /// The block or entity a quad belongs to.
@@ -102,48 +131,32 @@ pub(crate) struct QuadSource {
     pub(crate) centre: [f32; 3],
 }
 
-impl Attributes {
-    /// Appends four vertices. `light` holds block light, sky light and ambient
-    /// occlusion brightness per vertex, each in 0..=1.
-    pub(crate) fn push_quad(
-        &mut self,
-        positions: &[[f32; 3]; 4],
-        light: [[f32; 3]; 4],
-        source: &QuadSource,
-        surface: &Surface,
-    ) {
-        for (position, light) in positions.iter().zip(light) {
-            let [block, sky, occlusion] =
-                light.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
-            let [x, y, z] = std::array::from_fn(|axis| {
-                let distance = (source.centre[axis] - position[axis]) * 64.0;
-                distance.round().clamp(-127.0, 127.0) as i8
-            });
-            self.light.push([block, sky, occlusion, 0]);
-            self.tangents.push(surface.tangent);
-            self.mid_uvs.push(surface.mid_uv);
-            self.mid_blocks.push([x, y, z, source.emission as i8]);
-            self.ids.push(source.id);
+/// Encodes the bytes after the position, in corner order. `light` holds block
+/// light, sky light and ambient occlusion brightness, each in 0..=1.
+pub(crate) fn encode_quad(
+    positions: &[[f32; 3]; 4],
+    normals: &[[f32; 3]; 4],
+    uvs: &[[f32; 2]; 4],
+    colors: &[[f32; 4]; 4],
+    light: [[f32; 3]; 4],
+    source: &QuadSource,
+    surface: &Surface,
+) -> Result<[[u8; SURFACE_STRIDE]; 4], String> {
+    let mut surfaces = [[0; SURFACE_STRIDE]; 4];
+    for (i, bytes) in surfaces.iter_mut().enumerate() {
+        bytes[..16].copy_from_slice(&encode_material(uvs[i], normals[i], colors[i])?);
+        bytes[16..19].copy_from_slice(&light[i].map(unorm8));
+        bytes[20..24].copy_from_slice(&surface.tangent.map(|value| value as u8));
+        bytes[24..26].copy_from_slice(&surface.mid_uv[0].to_le_bytes());
+        bytes[26..28].copy_from_slice(&surface.mid_uv[1].to_le_bytes());
+        for (axis, offset) in bytes[28..31].iter_mut().enumerate() {
+            let distance = (source.centre[axis] - positions[i][axis]) * 64.0;
+            *offset = distance.round().clamp(-127.0, 127.0) as i8 as u8;
         }
+        bytes[31] = source.emission;
+        bytes[32..].copy_from_slice(&source.id.to_le_bytes());
     }
-
-    pub(crate) fn write(&self, vertex: usize, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(&self.light[vertex]);
-        bytes.extend_from_slice(&self.tangents[vertex].map(|value| value as u8));
-        for value in self.mid_uvs[vertex] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes.extend_from_slice(&self.mid_blocks[vertex].map(|value| value as u8));
-        bytes.extend_from_slice(&self.ids[vertex].to_le_bytes());
-    }
-
-    pub(crate) fn shrink_to_fit(&mut self) {
-        self.light.shrink_to_fit();
-        self.tangents.shrink_to_fit();
-        self.mid_uvs.shrink_to_fit();
-        self.mid_blocks.shrink_to_fit();
-        self.ids.shrink_to_fit();
-    }
+    Ok(surfaces)
 }
 
 /// How a quad's texture lies on it. Depends on neither position nor light, so
@@ -232,6 +245,8 @@ fn unit(vector: [f32; 3]) -> Option<[f32; 3]> {
 
 #[cfg(test)]
 mod tests {
+    mod regressions;
+
     use std::collections::{BTreeMap, HashMap};
 
     use nucleation::meshing::{MeshConfig, ResourcePackSource};

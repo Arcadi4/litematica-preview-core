@@ -1318,6 +1318,15 @@ pub(crate) fn input_signature(block: &InputBlock) -> String {
     signature
 }
 
+/// Mirror the 16 sign steps between Java and the mesher. The same reflection
+/// restores the Java value for shader rules. Leave fixed and invalid steps alone.
+pub(crate) fn sign_rotation(rotation: &str) -> Option<String> {
+    match rotation.parse::<u8>().ok()? {
+        step @ (1..=7 | 9..=15) => Some((16 - step).to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     let mut input = InputBlock::new(state.name.to_string());
     // A bare id denotes its default state. Explicit schematic properties win.
@@ -1340,10 +1349,9 @@ pub(crate) fn block_state_to_input_block(state: &BlockState) -> InputBlock {
     // Convert the board and its lettering together, never wall facings.
     if sign_text::is_sign(&state.name) {
         if let Some(rotation) = input.properties.get_mut("rotation")
-            && let Ok(step @ 1..=15) = rotation.parse::<u8>()
-            && step != 8
+            && let Some(reflected) = sign_rotation(rotation)
         {
-            *rotation = (16 - step).to_string();
+            *rotation = reflected;
         }
         if state.name.ends_with("_wall_sign") || state.name.ends_with("_wall_hanging_sign") {
             input

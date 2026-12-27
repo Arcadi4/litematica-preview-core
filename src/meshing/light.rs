@@ -637,6 +637,13 @@ impl<'a> Light<'a> {
         }
     }
 
+    fn read<T>(&self, block: BlockPosition, read: impl FnOnce(&LightGrid) -> T) -> T {
+        match self {
+            Self::Grid(grid) => read(grid),
+            Self::Tiles(tiles) => tiles.read(block, read),
+        }
+    }
+
     /// See [`LightGrid::vertex`].
     pub(crate) fn vertex(
         &self,
@@ -644,19 +651,21 @@ impl<'a> Light<'a> {
         position: [f32; 3],
         normal: [f32; 3],
     ) -> [f32; 2] {
-        match self {
-            Self::Grid(grid) => grid.vertex(block, position, normal),
-            Self::Tiles(tiles) => tiles.read(block, |grid| grid.vertex(block, position, normal)),
-        }
+        self.read(block, |grid| grid.vertex(block, position, normal))
     }
 
     /// Whether the neighbour of `block` on `side` hides the face between them.
     pub(crate) fn is_occluded(&self, block: BlockPosition, side: Direction) -> bool {
         let next = block.neighbor(side);
-        match self {
-            Self::Grid(grid) => grid.matter(next).occludes(),
-            Self::Tiles(tiles) => tiles.read(block, |grid| grid.matter(next).occludes()),
-        }
+        self.read(block, |grid| grid.matter(next).occludes())
+    }
+
+    /// A cut between two light-blocking cells has no open side for vertex
+    /// sampling. This includes tinted glass, which does not cull model faces.
+    pub(crate) fn solid_boundary(&self, block: BlockPosition, side: Direction) -> bool {
+        self.read(block, |grid| {
+            grid.matter(block).is_solid() && grid.matter(block.neighbor(side)).is_solid()
+        })
     }
 }
 
@@ -1139,6 +1148,27 @@ mod tests {
         let grid = flood([i32::MIN; 3], [i32::MAX; 3], &[(block, STONE)]);
         assert_eq!(grid.at(block), (0, 15));
         close(grid.vertex(block, [0.5, 0.5, 0.5], UP), [0.0, 15.0]);
+    }
+
+    #[test]
+    fn a_solid_cut_boundary_need_not_cull_a_face() {
+        let block = at(127, 0, 0);
+        let glass = block.neighbor(Direction::East);
+        let blocks = [
+            (block, STONE),
+            (glass, state("minecraft:tinted_glass", &[])),
+        ];
+        let sky = SkyTops::collect(blocks.into_iter());
+        let (min, max) = ([112, -15, -15], [144, 16, 16]);
+        for light in [
+            Light::new(min, max, blocks.into_iter(), &sky),
+            Light::Tiles(LightTiles::new(min, max, blocks.into_iter(), &sky)),
+        ] {
+            assert!(!light.is_occluded(block, Direction::East));
+            assert!(light.solid_boundary(block, Direction::East));
+            assert!(light.solid_boundary(glass, Direction::West));
+            assert!(!light.solid_boundary(glass, Direction::East));
+        }
     }
 
     fn state(name: &str, properties: &[(&str, &str)]) -> LightCell {

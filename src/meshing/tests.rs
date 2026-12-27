@@ -8,7 +8,8 @@ use fixtures::schematic;
 pub(crate) use fixtures::test_pack;
 
 fn area(mesh: &PreparedMesh) -> f64 {
-    mesh.layers()
+    mesh.as_classic()
+        .layers()
         .flat_map(|(layer, _, _)| {
             layer.indices.as_chunks::<3>().0.iter().map(move |indices| {
                 let a = layer.positions[indices[0] as usize];
@@ -32,7 +33,7 @@ type TriangleSignature = (u32, [VertexSignature; 3]);
 
 fn triangles(mesh: &PreparedMesh) -> Vec<TriangleSignature> {
     let mut result = Vec::new();
-    for (layer, _, alpha) in mesh.layers() {
+    for (layer, _, alpha) in mesh.as_classic().layers() {
         for indices in layer.indices.as_chunks::<3>().0 {
             let mut vertices = [[0; 10]; 3];
             for (slot, &index) in vertices.iter_mut().zip(indices) {
@@ -118,6 +119,7 @@ fn adjacent_core_blocks_have_no_hidden_boundary_faces_with_greedy() {
         for chunk in chunks {
             let mesh = chunk.unwrap();
             visible_area += area(&mesh);
+            let mesh = mesh.as_classic();
             assert!(
                 mesh.greedy_materials
                     .iter()
@@ -189,8 +191,8 @@ fn liquid_diagonal_above_and_transparency_match_whole_geometry() {
     );
     let config = MeshConfig::new().with_greedy_meshing(false);
     let whole = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
-    assert!(whole.layers().any(|(_, _, alpha)| alpha == 1));
-    assert!(whole.layers().any(|(_, _, alpha)| alpha == 2));
+    assert!(whole.as_classic().layers().any(|(_, _, alpha)| alpha == 1));
+    assert!(whole.as_classic().layers().any(|(_, _, alpha)| alpha == 2));
     let mut actual = Vec::new();
     with_meshes(schematic, &pack, &config, Some(1), |chunks| {
         for mesh in chunks {
@@ -223,6 +225,7 @@ fn host_cut_groups_match_in_column_transparent_culling() {
             let schematic = schematic(&[(0, 0, 0, left), (1, 0, 0, right)]);
             let mesh = PreparedMesh::from(schematic.to_mesh(&pack, &config).unwrap());
             let internal_faces = mesh
+                .as_classic()
                 .layers()
                 .filter(|(_, _, alpha)| *alpha == 2)
                 .flat_map(|(layer, _, _)| {
@@ -279,13 +282,14 @@ fn dynamic_particles_entities_and_position_keys_keep_one_atlas_layout() {
         }
         for mesh in chunks {
             let mesh = mesh.unwrap();
+            let geometry = mesh.as_classic();
             assert_eq!(
-                (mesh.atlas.width, mesh.atlas.height),
+                (geometry.atlas.width, geometry.atlas.height),
                 (atlas.width, atlas.height)
             );
-            assert_eq!(mesh.atlas.regions.len(), atlas.regions.len());
+            assert_eq!(geometry.atlas.regions.len(), atlas.regions.len());
             for (path, region) in &atlas.regions {
-                let actual = mesh.atlas.get_region(path).unwrap();
+                let actual = geometry.atlas.get_region(path).unwrap();
                 assert_eq!(
                     [actual.u_min, actual.v_min, actual.u_max, actual.v_max],
                     [region.u_min, region.v_min, region.u_max, region.v_max]
@@ -293,7 +297,7 @@ fn dynamic_particles_entities_and_position_keys_keep_one_atlas_layout() {
             }
             if mesh.chunk_coord == Some((3, 0, 0)) {
                 let region = atlas.get_region("__missing__").unwrap();
-                for (layer, _, _) in mesh.layers() {
+                for (layer, _, _) in geometry.layers() {
                     assert!(layer.uvs.iter().all(|uv| uv[0] >= region.u_min
                         && uv[0] <= region.u_max
                         && uv[1] >= region.v_min
@@ -323,12 +327,13 @@ fn atlas_pixels_reach_the_host_once_and_batches_keep_only_metadata() {
         assert!(pixels.iter().any(|&value| value != 0));
         for index in 0..chunks.batch_count() {
             let mesh = chunks.mesh_at(index).unwrap();
+            let atlas = &mesh.as_classic().atlas;
             assert!(
-                mesh.atlas.pixels.is_empty(),
+                atlas.pixels.is_empty(),
                 "a queued batch must not carry a copy of the atlas pixels"
             );
-            assert_eq!(mesh.atlas.width, chunks.atlas_width());
-            assert_eq!(mesh.atlas.height, chunks.atlas_height());
+            assert_eq!(atlas.width, chunks.atlas_width());
+            assert_eq!(atlas.height, chunks.atlas_height());
             assert!(!mesh.is_empty());
         }
     });
@@ -349,6 +354,8 @@ fn greedy_mode_keeps_cutouts_and_repeat_uvs() {
     let mesh = with_meshes(schematic, &pack, &config, Some(64), |chunks| {
         chunks.next().unwrap().unwrap()
     });
+    assert!((area(&mesh) - 30.0).abs() < 1e-6);
+    let mesh = mesh.as_classic();
     assert!(mesh.layers().any(|(_, _, alpha)| alpha == 1));
     assert!(mesh.layers().any(|(_, _, alpha)| alpha == 2));
     assert!(
@@ -357,7 +364,6 @@ fn greedy_mode_keeps_cutouts_and_repeat_uvs() {
             .flat_map(|material| material.opaque.uvs.iter())
             .any(|uv| uv[0] > 1.0 || uv[1] > 1.0)
     );
-    assert!((area(&mesh) - 30.0).abs() < 1e-6);
 }
 
 #[test]
@@ -561,7 +567,13 @@ fn unseparated_sources_keep_absolute_coordinates_beyond_the_packed_range() {
         .unwrap()
         .unwrap();
     assert!(mesh.bounds.min[0] <= -5_000.0 && mesh.bounds.max[0] >= 5_000.0);
-    assert!(mesh.opaque.positions.iter().any(|p| p[2] >= 5_000.0));
+    assert!(
+        mesh.as_classic()
+            .opaque
+            .positions
+            .iter()
+            .any(|p| p[2] >= 5_000.0)
+    );
 }
 
 #[test]
@@ -783,6 +795,7 @@ fn greedy_mode_preserves_mixed_cutout_faces_and_missing_texture_pixels() {
     let greedy = build(true);
     let unmerged = build(false);
     assert_eq!(triangles(&greedy), triangles(&unmerged));
+    let greedy = greedy.as_classic();
     assert!(
         greedy
             .cutout
@@ -856,6 +869,7 @@ fn unseparated_mesh_preserves_full_context_materials_and_shared_atlas() {
         assert!(chunks.next().is_none());
         assert_eq!(actual.chunk_coord, None);
         assert_eq!(triangles(&actual), triangles(&expected));
+        let actual = actual.as_classic();
         assert!(actual.atlas.pixels.is_empty());
         assert_eq!(
             (actual.atlas.width, actual.atlas.height),
@@ -1010,7 +1024,7 @@ fn animated_block_texture_publishes_its_first_frame_pixels() {
     let height = chunks.atlas_height() as usize;
     let pixels = chunks.take_atlas_pixels();
     let mesh = chunks.next().unwrap().unwrap();
-    let region = mesh.atlas.get_region("block/stone").unwrap();
+    let region = mesh.as_classic().atlas.get_region("block/stone").unwrap();
     let x = (region.u_min * width as f32).round() as usize;
     let y = (region.v_min * height as f32).round() as usize;
     let offset = (y * width + x) * 4;
@@ -1060,7 +1074,7 @@ fn block_geometry(source: &CompactBlocks, block: (i32, i32, i32)) -> Vec<[f32; 3
     };
     let mut points = Vec::new();
     while let Some(mesh) = meshes.next().transpose().unwrap() {
-        for (layer, _, _) in mesh.layers() {
+        for (layer, _, _) in mesh.as_classic().layers() {
             for triangle in layer.indices.as_chunks::<3>().0 {
                 let vertices = [
                     offset(&layer.positions[triangle[0] as usize]),
@@ -1481,6 +1495,7 @@ fn sign_text_draws_glyphs_from_the_shared_font_tile() {
         };
         for chunk in chunks {
             let mesh = chunk.unwrap();
+            let mesh = mesh.as_classic();
             let Some(font) = mesh.atlas.get_region(super::sign_board::FONT_TILE) else {
                 continue;
             };
@@ -1599,6 +1614,7 @@ fn overlong_board_text_stops_at_the_board_edge() {
         let mut glyph_triangles = 0;
         for chunk in chunks {
             let mesh = chunk.unwrap();
+            let mesh = mesh.as_classic();
             let font = mesh
                 .atlas
                 .get_region(super::sign_board::FONT_TILE)
@@ -1718,6 +1734,7 @@ fn board_text_uses_vanilla_ink_and_outline_colors() {
     with_meshes(world, &pack, &config, None, |chunks| {
         for chunk in chunks {
             let mesh = chunk.unwrap();
+            let mesh = mesh.as_classic();
             let Some(font) = mesh.atlas.get_region(super::sign_board::FONT_TILE) else {
                 continue;
             };
