@@ -344,12 +344,21 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         Ok(count as usize)
     }
 
-    fn string(&mut self, retain: bool) -> Result<Option<String>, String> {
+    fn string_length(&mut self) -> Result<usize, String> {
         let length = u16::from_be_bytes(self.input.number()?) as usize;
         if length > self.input.limits.max_nbt_string_bytes {
             return Err("NBT string limit exceeded".into());
         }
-        self.read_string(length, retain)
+        Ok(length)
+    }
+
+    fn string(&mut self, retain: bool) -> Result<Option<String>, String> {
+        let length = self.string_length()?;
+        if !retain {
+            self.input.skip(length)?;
+            return Ok(None);
+        }
+        self.read_string(length).map(Some)
     }
 
     /// One sign string. A whole board row longer than the board can show keeps
@@ -357,10 +366,7 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
     /// entity's budget marks its row blank, so a truncated component cannot
     /// still render as visible text.
     fn sign_string(&mut self, row: bool) -> Result<Option<String>, String> {
-        let length = u16::from_be_bytes(self.input.number()?) as usize;
-        if length > self.input.limits.max_nbt_string_bytes {
-            return Err("NBT string limit exceeded".into());
-        }
+        let length = self.string_length()?;
         if row && length > sign_text::MAX_LINE_BYTES {
             self.input.skip(length)?;
             return Ok(Some(String::new()));
@@ -370,10 +376,10 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             self.sign_overflow |= !row;
             return Ok(Some(String::new()));
         }
-        self.read_string(length, true)
+        self.read_string(length).map(Some)
     }
 
-    fn read_string(&mut self, length: usize, retain: bool) -> Result<Option<String>, String> {
+    fn read_string(&mut self, length: usize) -> Result<String, String> {
         let needed = length + 4;
         self.string.clear();
         self.string
@@ -384,21 +390,18 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         self.string[1..3].copy_from_slice(&(length as u16).to_be_bytes());
         self.input.bytes(&mut self.string[3..3 + length])?;
         if let Ok(text) = std::str::from_utf8(&self.string[3..3 + length]) {
-            if !retain {
-                return Ok(None);
-            }
             let mut result = String::new();
             result
                 .try_reserve_exact(text.len())
                 .map_err(|error| error.to_string())?;
             result.push_str(text);
-            return Ok(Some(result));
+            return Ok(result);
         }
         // Fall back to Quartz's Java CESU-8 root-name decoder for invalid UTF-8.
         let (_, text) =
             quartz_nbt::io::read_nbt(&mut Cursor::new(&self.string), Flavor::Uncompressed)
                 .map_err(|error| error.to_string())?;
-        Ok(retain.then_some(text))
+        Ok(text)
     }
 
     fn spend_sign(&mut self, bytes: usize) -> bool {
@@ -411,7 +414,7 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         }
     }
 
-    fn next_field(&mut self, count: &mut usize) -> Result<Option<(u8, String)>, String> {
+    fn field_tag(&mut self, count: &mut usize) -> Result<Option<u8>, String> {
         let tag = self.input.byte()?;
         if tag == 0 {
             return Ok(None);
@@ -420,6 +423,13 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         if *count > self.input.limits.max_nbt_collection_items {
             return Err("NBT collection limit exceeded".into());
         }
+        Ok(Some(tag))
+    }
+
+    fn next_field(&mut self, count: &mut usize) -> Result<Option<(u8, String)>, String> {
+        let Some(tag) = self.field_tag(count)? else {
+            return Ok(None);
+        };
         let name = self.string(true)?.expect("retained NBT name");
         Ok(Some((tag, name)))
     }
@@ -529,6 +539,20 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             }
             9 => {
                 let (child, count) = self.list()?;
+                if matches!(keep, Keep::None) && count != 0 && matches!(child, 1..=6) {
+                    let width = match child {
+                        1 => 1,
+                        2 => 2,
+                        3 | 5 => 4,
+                        _ => 8,
+                    };
+                    // list() checked the node budget for all children at this depth.
+                    self.node(depth + 1)?;
+                    self.nodes += count - 1;
+                    self.input
+                        .skip(count.checked_mul(width).ok_or("NBT list size overflow")?)?;
+                    return Ok(None);
+                }
                 let take = match keep {
                     Keep::Position if child == 6 && count == 3 => 3,
                     Keep::Rotation if child == 5 => count.min(1),
@@ -635,14 +659,17 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                 if keep.retains_sign() && !retain {
                     self.sign_overflow = true;
                 }
-                let mut compound = NbtCompound::new();
                 let mut count = 0;
+                if !retain {
+                    while let Some(child) = self.field_tag(&mut count)? {
+                        self.string(false)?;
+                        self.payload(child, depth + 1, Keep::None)?;
+                    }
+                    return Ok(None);
+                }
+                let mut compound = NbtCompound::new();
                 while let Some((child, name)) = self.next_field(&mut count)? {
-                    let selection = if retain {
-                        keep.field(&name)
-                    } else {
-                        Keep::None
-                    };
+                    let selection = keep.field(&name);
                     let value = self.payload(child, depth + 1, selection)?;
                     if let Some(value) = value {
                         compound
@@ -650,12 +677,12 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
                             .try_reserve(1)
                             .map_err(|error| error.to_string())?;
                         compound.insert(name, value);
-                    } else if retain {
+                    } else {
                         // Later fields replace earlier fields regardless of type.
                         compound.inner_mut().shift_remove(&name);
                     }
                 }
-                Ok(retain.then_some(NbtTag::Compound(compound)))
+                Ok(Some(NbtTag::Compound(compound)))
             }
             _ => Err("invalid NBT tag".into()),
         }
