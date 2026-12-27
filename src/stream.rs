@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 pub struct MeshStream<'a> {
     chunks: ChunkMeshes<'a>,
     next_batch: usize,
+    // A packing error or late cancellation advances next without publishing.
+    unpublished: Vec<usize>,
     pending: VecDeque<PreparedMesh>,
     workers: usize,
     budget: Option<WorkBudget>,
@@ -81,6 +83,7 @@ impl<'a> MeshStream<'a> {
         Ok(Self {
             chunks,
             next_batch: 0,
+            unpublished: Vec::new(),
             pending: VecDeque::new(),
             workers,
             budget: None,
@@ -144,10 +147,44 @@ impl<'a> MeshStream<'a> {
             current()?;
             self.pending.pop_front().expect("nonempty mesh window")
         };
+        let index = self.next_batch;
         self.next_batch += 1;
+        self.pack(output, current)
+            .map(Some)
+            .inspect_err(|_| self.unpublished.push(index))
+    }
+
+    /// Rebuild geometry already emitted by `next`, without disturbing the
+    /// ordered window. The host must retain this stream's first-use textures.
+    pub fn remesh(
+        &mut self,
+        index: usize,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<MeshBatch, String> {
+        current()?;
+        if index >= self.next_batch || self.unpublished.binary_search(&index).is_ok() {
+            return Err("Only a previously emitted mesh batch can be rebuilt.".into());
+        }
+        let mesh = if self.chunks.can_mesh_inline(index) {
+            parallel::run_task(|| self.chunks.mesh_at(index))?
+        } else {
+            // Poll cancellation on the coordinator even for one large chunk.
+            let mut mesh = None;
+            self.generate(index..index + 1, |output| mesh = Some(output), current)?;
+            mesh.expect("one mesh requested")
+        };
+        current()?;
+        self.pack(mesh, current)
+    }
+
+    fn pack(
+        &mut self,
+        output: PreparedMesh,
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<MeshBatch, String> {
         let batch = self.packer.pack(output)?;
         current()?;
-        Ok(Some(batch))
+        Ok(batch)
     }
 
     fn fill_window(&mut self, current: &impl Fn() -> Result<(), String>) -> Result<(), String> {
@@ -200,5 +237,11 @@ impl<'a> MeshStream<'a> {
             },
             current,
         )
+    }
+
+    /// Source cell bounds in block-center coordinates, before meshing. Returns
+    /// `None` for an unchunked source or an index outside this stream.
+    pub fn chunk_bounds(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
+        self.chunks.chunk_bounds(index)
     }
 }
