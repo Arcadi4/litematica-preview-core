@@ -12,6 +12,8 @@ use crate::shaded_caps::ShadedCaps;
 use crate::shading::{PartClass, SHADER_VERTEX_STRIDE, ShaderLayer};
 use crate::{PreviewInfo, meshing::font};
 
+pub(crate) mod replay;
+
 /// UNORM16x4 position, float2 UV, SNORM8x4 normal, UNORM8x4 color.
 /// All multibyte values are little-endian; each part starts on a 4-byte boundary.
 pub const VERTEX_STRIDE: usize = 24;

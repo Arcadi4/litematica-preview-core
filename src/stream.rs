@@ -4,7 +4,7 @@
 //! unchunked geometry needs the float-position fallback.
 use crate::{
     DecodedSchematic, MaterialMaps, MeshBatch, ShaderRules, Texture,
-    batch::{BatchPacker, PreparedMesh},
+    batch::{BatchPacker, PreparedMesh, replay::BlendOrder},
     meshing::ChunkMeshes,
     parallel,
 };
@@ -21,6 +21,8 @@ pub struct MeshStream<'a> {
     workers: usize,
     budget: Option<WorkBudget>,
     packer: BatchPacker,
+    // Only batches with unordered translucent greedy planes need replay metadata.
+    blend_orders: Vec<(usize, BlendOrder)>,
 }
 
 struct WorkBudget {
@@ -85,6 +87,7 @@ impl<'a> MeshStream<'a> {
             workers,
             budget: None,
             packer,
+            blend_orders: Vec::new(),
         })
     }
 
@@ -146,17 +149,21 @@ impl<'a> MeshStream<'a> {
             current()?;
             self.pending.pop_front().expect("nonempty mesh window")
         };
+        let order = BlendOrder::capture(&output);
         let batch = self
             .packer
             .pack_checked(output, None, current)
             // The consumed mesh must be regenerated before any queued successors.
             .inspect_err(|_| self.pending.clear())?;
+        if let Some(order) = order {
+            self.blend_orders.push((self.next_batch, order));
+        }
         self.next_batch += 1;
         Ok(Some(batch))
     }
 
-    /// Rebuild geometry already emitted by `next`, without disturbing the
-    /// ordered window. The host must retain this stream's first-use textures.
+    /// Rebuild a delivered batch with its original blended draw order, without
+    /// disturbing the ordered window. The host must retain the first-use textures.
     pub fn remesh(
         &mut self,
         index: usize,
@@ -166,7 +173,7 @@ impl<'a> MeshStream<'a> {
         if index >= self.next_batch {
             return Err("Only a previously emitted mesh batch can be rebuilt.".into());
         }
-        let mesh = if self.chunks.can_mesh_inline(index) {
+        let mut mesh = if self.chunks.can_mesh_inline(index) {
             parallel::run_task(|| self.chunks.mesh_at(index))?
         } else {
             // Poll cancellation on the coordinator even for one large chunk.
@@ -175,6 +182,9 @@ impl<'a> MeshStream<'a> {
             mesh.expect("one mesh requested")
         };
         current()?;
+        if let Ok(slot) = self.blend_orders.binary_search_by_key(&index, |&(i, _)| i) {
+            self.blend_orders[slot].1.restore(&mut mesh)?;
+        }
         self.packer.pack_checked(mesh, None, current)
     }
 
