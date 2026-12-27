@@ -1,6 +1,6 @@
 //! With neither culling nor a light map, ordinary model faces only translate.
-//! Sample each state at the origin, then replay its atlas layers in block order
-//! and merge its opaque greedy faces a plane at a time.
+//! Sample ordinary models once per state and replay their atlas layers in
+//! block order. Greedy faces merge one plane at a time.
 
 use super::*;
 
@@ -21,33 +21,61 @@ pub(super) fn build(
     // Slot zero is air or a block drawn by another pass.
     const MAX_SAMPLES: usize = 256;
     let mut slots = vec![0u16; passes.palette.len()];
-    let mut distinct = 0;
+    let mut samples = Vec::new();
     let mut repeats = [0usize; MAX_SAMPLES + 1];
     let mut count = 0;
     for (_, state) in selected.clone() {
         count += 1;
         let slot = &mut slots[state as usize];
         if *slot == 0 {
-            if distinct == MAX_SAMPLES || passes.plain(state as usize).is_some() {
+            if samples.len() == MAX_SAMPLES || passes.plain(state as usize).is_some() {
                 return Ok(None);
             }
-            distinct += 1;
-            *slot = distinct as u16;
+            // A gap prevents merges between samples, even for identical tiles.
+            samples.push((BlockPosition::new(2 * samples.len() as i32, 0, 0), state));
+            *slot = samples.len() as u16;
         } else {
             repeats[usize::from(*slot)] += 1;
         }
     }
     let limit = (count / 2).min(MAX_SAMPLES);
-    if distinct > limit {
+    if samples.len() > limit {
         return Ok(None);
     }
     let Some(mut grid) = Grid::new(blocks) else {
         return Ok(None);
     };
     let mut templates = Templates::default();
+    if pass == Pass::Greedy && samples.len() > 1 && can_batch(passes, &samples) {
+        for (p, state) in selected {
+            let cell = grid.index(p);
+            if grid.cells[cell] != 0 {
+                return Ok(None);
+            }
+            grid.cells[cell] = slots[state as usize];
+        }
+        let Some(mut output) = passes.run(pass, None, &samples, atlas, None)? else {
+            return Ok(None);
+        };
+        // Only greedy quads have exact cell bounds. Never infer a model's
+        // origin from arbitrary atlas geometry, which may overhang its cell.
+        if !output.opaque.is_empty() || !output.cutout.is_empty() || !output.transparent.is_empty()
+        {
+            return Ok(None);
+        }
+        templates.cubes.resize(samples.len() + 1, [0; 6]);
+        if templates
+            .capture(output.materials.drain(..), None)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        output.materials = templates.finish(&grid);
+        return Ok(Some(output));
+    }
     let mut reusable = [0u16; MAX_SAMPLES + 1];
-    let mut required = distinct;
-    let mut models: Vec<Model> = Vec::with_capacity(distinct);
+    let mut required = samples.len();
+    let mut models: Vec<Model> = Vec::with_capacity(samples.len());
     for (p, state) in selected.clone() {
         let cell = grid.index(p);
         if grid.cells[cell] != 0 {
@@ -77,7 +105,7 @@ pub(super) fn build(
             let slot = templates.cubes.len();
             templates.cubes.push([0; 6]);
             if templates
-                .capture(model.output.materials.drain(..), slot)
+                .capture(model.output.materials.drain(..), Some(slot))
                 .is_none()
             {
                 return Ok(None);
@@ -98,6 +126,53 @@ pub(super) fn build(
         transparent: grid.expand(selected, &models, |m| &m.transparent)?,
         materials: templates.finish(&grid),
     }))
+}
+
+// Restrict the shared builder to unrotated cubes. Mixed models need their
+// own atlas layers, so avoid building the whole pass speculatively.
+fn can_batch(passes: &Passes<'_>, samples: &[(BlockPosition, u32)]) -> bool {
+    let states = StateResolver::new(passes.pack);
+    let models = ModelResolver::new(passes.pack);
+    let mut checked = FxHashSet::default();
+    samples.iter().all(|&(_, state)| {
+        let block = passes.block(false, state as usize);
+        if !local_model(block) {
+            return false;
+        }
+        let Ok(mut variants) = states.resolve(block) else {
+            return false;
+        };
+        if variants.len() != 1 {
+            return false;
+        }
+        let variant = variants.pop().unwrap();
+        if variant.x != 0 || variant.y != 0 {
+            return false;
+        }
+        if checked.contains(&variant.model) {
+            return true;
+        }
+        let Ok(model) = models.resolve(&variant.model) else {
+            return false;
+        };
+        checked.insert(variant.model);
+        let [element] = model.elements.as_slice() else {
+            return false;
+        };
+        element.from == [0.0; 3]
+            && element.to == [16.0; 3]
+            && element.rotation.is_none()
+            && element
+                .faces
+                .values()
+                .all(|f| f.rotation == 0 && f.uv_or_default() == [0.0, 0.0, 16.0, 16.0])
+    })
+}
+
+fn local_model(block: &InputBlock) -> bool {
+    !crate::meshing::atlas::position_dependent(block)
+        && detect_block_entity(block).is_none()
+        && detect_mob(block).is_none()
 }
 
 struct Model {
@@ -121,9 +196,7 @@ impl Model {
         };
         let new_builder = || MeshBuilder::new(passes.pack, config, None, passes.liquids, None);
         let mut builder = new_builder();
-        let mut local = !crate::meshing::atlas::position_dependent(block)
-            && detect_block_entity(block).is_none()
-            && detect_mob(block).is_none();
+        let mut local = local_model(block);
         if local {
             builder
                 .add_block(BlockPosition::new(0, 0, 0), block)
@@ -320,7 +393,7 @@ impl Templates {
     fn capture(
         &mut self,
         meshes: impl Iterator<Item = GreedyMaterialOutput>,
-        slot: usize,
+        slot: Option<usize>,
     ) -> Option<()> {
         for mut mesh in meshes {
             // Greedy transparent tiles keep the original builder's draw order.
@@ -338,7 +411,14 @@ impl Templates {
                 });
             quad_layout(&opaque)?;
             for (mut quad, pattern) in read_quads(&opaque) {
-                let cube = self.cubes.get_mut(slot)?;
+                let index = slot.unwrap_or_else(|| {
+                    let sample = (quad.positions[0][0] * 0.5).round();
+                    for p in &mut quad.positions {
+                        p[0] -= sample * 2.0;
+                    }
+                    sample as usize + 1
+                });
+                let cube = self.cubes.get_mut(index)?;
                 let side = Direction::ALL
                     .iter()
                     .position(|d| quad.normals == [d.normal(); 4])?;
