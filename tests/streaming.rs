@@ -269,6 +269,71 @@ fn three_and_nine_bit_states_cross_words_and_stream_read_boundaries() {
     }
 }
 
+#[test]
+fn sparse_nonzero_air_preserves_split_indices_counts_and_the_partial_last_word() {
+    let pack = fixtures::test_pack();
+    let palette = [
+        "minecraft:stone",
+        "minecraft:glass",
+        "minecraft:cave_air",
+        "minecraft:void_air",
+        "minecraft:stone",
+        "minecraft:air",
+    ];
+    let volume = 101 * 693;
+    // 5 -> 4 changes only the low bit at the end of a word. 5 -> 1
+    // changes only the high bit at the start of the following word.
+    let changes = [
+        (21, 4),
+        (42, 1),
+        (16_383, 2),
+        (16_384, 3),
+        (65_536 + 21, 0),
+        (volume - 1, 1),
+    ];
+    let mut states = (0..volume).map(|i| (i, 5)).collect::<Vec<_>>();
+    for (index, id) in changes {
+        states[index].1 = id;
+    }
+    // Nonzero padding is not another (out-of-range) palette index.
+    states.push((volume, 7));
+    let size = [-101, 1, 693];
+    let bytes = encoded(&root(vec![(
+        "packed",
+        region(size, [100, 0, 0], &palette, &states),
+    )]));
+    let mut baseline = palette;
+    baseline.swap(0, 5);
+    let expected = encoded(&root(vec![(
+        "packed",
+        region(
+            size,
+            [100, 0, 0],
+            &baseline,
+            &changes.map(|(i, id)| (i, if id == 0 { 5 } else { id })),
+        ),
+    )]));
+    let reference = preview(&expected, &pack);
+    assert_eq!(reference.info.block_count, changes.len() as i64);
+    same_preview(&preview(&bytes, &pack), &reference);
+    if litematica_preview_core::max_worker_threads() >= 2 {
+        let serial = threaded_preview(&expected, &pack, None, false);
+        for speed_first in [false, true] {
+            let parallel = threaded_preview(&bytes, &pack, Some(2), speed_first);
+            assert_eq!(parallel.0.block_count, serial.0.block_count);
+            assert_eq!(parallel.1, serial.1);
+        }
+    }
+    states[65_536 + 42].1 = 7;
+    rejected(
+        &encoded(&root(vec![(
+            "invalid",
+            region(size, [100, 0, 0], &palette, &states),
+        )])),
+        &pack,
+    );
+}
+
 fn overlap_root(order: &[&str]) -> NbtCompound {
     root(
         order
@@ -587,7 +652,15 @@ fn gzip_crc_size_and_truncated_trailers_are_validated_before_consumption() {
 #[test]
 fn cancellation_interrupts_early_and_late_scans_without_delivering_partial_geometry() {
     let pack = fixtures::test_pack();
-    for skipped_extension in [false, true] {
+    for (skipped_extension, thread_count) in [(false, None), (true, None), (false, Some(2))] {
+        if thread_count.is_some_and(|count| count > litematica_preview_core::max_worker_threads()) {
+            continue;
+        }
+        let options = PreviewOptions {
+            chunk_size: thread_count.map(|_| 16),
+            thread_count,
+            ..options()
+        };
         let mut model = if skipped_extension {
             single_block()
         } else {
@@ -611,7 +684,7 @@ fn cancellation_interrupts_early_and_late_scans_without_delivering_partial_geome
         let info = load_chunks(
             &bytes,
             &pack,
-            options(),
+            options,
             |_| {
                 before_consume.set(calls.get());
                 Ok(())
@@ -634,7 +707,7 @@ fn cancellation_interrupts_early_and_late_scans_without_delivering_partial_geome
             let result = load_chunks(
                 &bytes,
                 &pack,
-                options(),
+                options,
                 |_| {
                     consumed.set(true);
                     Ok(())

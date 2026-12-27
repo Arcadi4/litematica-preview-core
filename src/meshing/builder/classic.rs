@@ -1,5 +1,7 @@
 use super::*;
 
+mod solid;
+
 /// Blended layers draw in emission order, so fluids mesh before every other
 /// state: a pane in front of water must blend over it from any side.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,12 +41,19 @@ pub(super) fn build(input: Build<'_>) -> Result<PreparedMesh, String> {
     let shared_atlas = passes.shared_atlas;
     let mut boards = Vec::new();
     let mut output = ClassicGeometry::new(atlas_metadata(shared_atlas));
+    let reuse_models = culler.is_none() && cuts.is_none() && passes.config.greedy_meshing;
     // A second builder is only needed for cutout/missing-texture states in greedy
     // mode. Finish each builder before starting the next to bound scratch memory.
     for pass in [Pass::Fluids, Pass::Greedy, Pass::Atlas] {
-        if let Some(mut main) =
-            passes.run(pass, culler, blocks, &mut output.atlas, Some(&mut boards))?
+        let main = if reuse_models
+            && pass != Pass::Fluids
+            && let Some(main) = solid::build(passes, pass, blocks, &mut output.atlas)?
         {
+            Some(main)
+        } else {
+            passes.run(pass, culler, blocks, &mut output.atlas, Some(&mut boards))?
+        };
+        if let Some(mut main) = main {
             if let Some(cuts) = cuts {
                 main.retain(|quad| cuts.column.side(quad) == CutSide::None, true);
             }
@@ -130,6 +139,10 @@ pub(super) fn build(input: Build<'_>) -> Result<PreparedMesh, String> {
             output.greedy_materials.push(page.into());
         }
     }
+    Ok(finish(output, bounds))
+}
+
+fn finish(mut output: ClassicGeometry, bounds: BoundingBox) -> PreparedMesh {
     tighten_layer(&mut output.opaque);
     tighten_layer(&mut output.cutout);
     tighten_layer(&mut output.lava);
@@ -142,7 +155,7 @@ pub(super) fn build(input: Build<'_>) -> Result<PreparedMesh, String> {
     for tagged in &mut output.transparent {
         tighten_layer(&mut tagged.layer);
     }
-    Ok(PreparedMesh::classic(output, bounds))
+    PreparedMesh::classic(output, bounds)
 }
 
 fn append_blend(output: &mut ClassicGeometry, layer: MeshLayer) -> Result<(), String> {
@@ -243,6 +256,18 @@ impl Passes<'_> {
                 .add_block(position, block)
                 .map_err(|error| error.to_string())?;
         }
+        let output = self.finish_pass(builder, atlas)?;
+        if !self.alias_missing_refs {
+            validate_atlas(self.shared_atlas, atlas)?;
+        }
+        Ok(Some(output))
+    }
+
+    fn finish_pass(
+        &self,
+        builder: MeshBuilder<'_>,
+        atlas: &mut TextureAtlas,
+    ) -> Result<PassOutput, String> {
         // Hand the mesher a pixel-free atlas copy: it only reads atlas regions
         // to place UVs, and the pixel storage already reached the host as the
         // shared RGBA pixels, so a queued batch never holds a second copy.
@@ -255,10 +280,8 @@ impl Passes<'_> {
         let (opaque, cutout, transparent, built, materials, _) = builder
             .build(Some(supplied))
             .map_err(|error| error.to_string())?;
-        // `build(Some)` can silently repack when a generated texture was missed.
-        if !self.alias_missing_refs {
-            validate_atlas(self.shared_atlas, &built)?;
-        }
+        // `build(Some)` can silently repack. The caller validates once after
+        // the pass, including when several model samples share this atlas.
         *atlas = built;
         let materials = materials
             .into_iter()
@@ -277,12 +300,12 @@ impl Passes<'_> {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Some(PassOutput {
+        Ok(PassOutput {
             opaque,
             cutout,
             transparent,
             materials,
-        }))
+        })
     }
 
     fn caps(
