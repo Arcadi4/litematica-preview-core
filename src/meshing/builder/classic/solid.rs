@@ -44,6 +44,7 @@ pub(super) fn build(
     let Some(mut grid) = Grid::new(blocks) else {
         return Ok(None);
     };
+    let mut templates = Templates::default();
     let mut reusable = [0u16; MAX_SAMPLES + 1];
     let mut required = distinct;
     let mut models: Vec<Model> = Vec::with_capacity(distinct);
@@ -61,15 +62,6 @@ pub(super) fn build(
         }
         let block = passes.block(false, state as usize);
         let mut model = Model::sample(passes, pass, block, p, atlas)?;
-        // Greedy transparent tiles keep the original builder's draw order.
-        if model
-            .output
-            .materials
-            .iter()
-            .any(|m| !m.transparent.indices.is_empty())
-        {
-            return Ok(None);
-        }
         if !model.local {
             // A position-dependent state needs one sample per placement.
             required += std::mem::take(&mut repeats[id]);
@@ -81,6 +73,16 @@ pub(super) fn build(
                 translate_layer(&mut material.opaque, [p.x, p.y, p.z].map(|v| -(v as f32)));
             }
         }
+        if pass == Pass::Greedy {
+            let slot = templates.cubes.len();
+            templates.cubes.push([0; 6]);
+            if templates
+                .capture(model.output.materials.drain(..), slot)
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
         grid.cells[cell] = models.len() as u16 + 1;
         if model.local {
             *slot = grid.cells[cell];
@@ -90,20 +92,11 @@ pub(super) fn build(
     if !passes.alias_missing_refs {
         validate_atlas(passes.shared_atlas, atlas)?;
     }
-    let mut materials = Vec::new();
-    if pass == Pass::Greedy {
-        let Some((cubes, faces)) = templates(&mut models, &mut materials) else {
-            return Ok(None);
-        };
-        if !faces.is_empty() {
-            grid.emit(&cubes, &faces, &mut materials);
-        }
-    }
     Ok(Some(PassOutput {
         opaque: grid.expand(selected.clone(), &models, |m| &m.opaque)?,
         cutout: grid.expand(selected.clone(), &models, |m| &m.cutout)?,
         transparent: grid.expand(selected, &models, |m| &m.transparent)?,
-        materials,
+        materials: templates.finish(&grid),
     }))
 }
 
@@ -305,27 +298,47 @@ struct Face {
     pattern: [u32; 6],
 }
 
-/// A model may contribute any subset of greedy sides. The remaining faces
-/// (including overlays and rotated UVs) stay in its regular atlas layers.
-fn templates(
-    models: &mut [Model],
-    materials: &mut Vec<GreedyMaterialOutput>,
-) -> Option<(Vec<[u16; 6]>, Vec<Face>)> {
-    let mut cubes = vec![[0; 6]; models.len() + 1];
-    let mut faces = Vec::new();
-    let mut ids = FxHashMap::default();
-    for (model, cube) in models.iter_mut().zip(&mut cubes[1..]) {
-        for mut mesh in model.output.materials.drain(..) {
+struct Templates {
+    cubes: Vec<[u16; 6]>,
+    faces: Vec<Face>,
+    ids: FxHashMap<(usize, usize, [u32; 4]), u16>,
+    materials: Vec<GreedyMaterialOutput>,
+}
+
+impl Default for Templates {
+    fn default() -> Self {
+        Self {
+            cubes: vec![[0; 6]],
+            faces: Vec::new(),
+            ids: FxHashMap::default(),
+            materials: Vec::new(),
+        }
+    }
+}
+
+impl Templates {
+    fn capture(
+        &mut self,
+        meshes: impl Iterator<Item = GreedyMaterialOutput>,
+        slot: usize,
+    ) -> Option<()> {
+        for mut mesh in meshes {
+            // Greedy transparent tiles keep the original builder's draw order.
+            if !mesh.transparent.indices.is_empty() {
+                return None;
+            }
             let opaque = std::mem::take(&mut mesh.opaque);
-            let material = materials
+            let material = self
+                .materials
                 .iter()
                 .position(|m| m.texture_path == mesh.texture_path)
                 .unwrap_or_else(|| {
-                    materials.push(mesh);
-                    materials.len() - 1
+                    self.materials.push(mesh);
+                    self.materials.len() - 1
                 });
             quad_layout(&opaque)?;
             for (mut quad, pattern) in read_quads(&opaque) {
+                let cube = self.cubes.get_mut(slot)?;
                 let side = Direction::ALL
                     .iter()
                     .position(|d| quad.normals == [d.normal(); 4])?;
@@ -341,18 +354,25 @@ fn templates(
                 }
                 // Equal material and quantized tint merge across palette entries.
                 let key = (side, material, quad.colors[0].map(f32::to_bits));
-                *id = *ids.entry(key).or_insert_with(|| {
-                    faces.push(Face {
+                *id = *self.ids.entry(key).or_insert_with(|| {
+                    self.faces.push(Face {
                         material,
                         quad,
                         pattern,
                     });
-                    faces.len() as u16
+                    self.faces.len() as u16
                 });
             }
         }
+        Some(())
     }
-    Some((cubes, faces))
+
+    fn finish(mut self, grid: &Grid) -> Vec<GreedyMaterialOutput> {
+        if !self.faces.is_empty() {
+            grid.emit(&self.cubes, &self.faces, &mut self.materials);
+        }
+        self.materials
+    }
 }
 
 /// Match the upstream v-major scan: expand along u first, then take only
