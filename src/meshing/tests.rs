@@ -486,6 +486,106 @@ fn packed_chunks_round_trip_block_boundaries_at_every_chunk_size() {
 }
 
 #[test]
+fn preview_cell_bounds_use_the_source_grid_not_the_occupied_extent() {
+    let pack = test_pack();
+    let config = MeshConfig::new();
+    let model = schematic(&[(-17, -1, 16, "minecraft:stone")]);
+    with_meshes(model.clone(), &pack, &config, Some(16), |meshes| {
+        assert_eq!(
+            meshes.chunk_bounds(0),
+            Some(([-32.5, -16.5, 15.5], [-16.5, -0.5, 31.5]))
+        );
+        assert_eq!(meshes.chunk_bounds(1), None);
+    });
+    with_meshes(model, &pack, &config, None, |meshes| {
+        assert_eq!(meshes.chunk_bounds(0), None);
+    });
+}
+
+#[test]
+fn adaptive_split_matches_direct_decode_across_negative_borders_and_overlaps() {
+    fn build(size: i32) -> CompactBlocks {
+        let mut builder = CompactBlocksBuilder::new(Some(size)).unwrap();
+        let palette: Vec<_> = (0..64)
+            .map(|i| BlockState::new(&format!("test:state_{i}")))
+            .collect();
+        builder.begin_source().unwrap();
+        let entries = builder.register_palette(&palette).unwrap();
+        for y in -32..0 {
+            for z in (-32..32).step_by(4) {
+                for x in -32..0 {
+                    let state = (x + 32 + (z + 32) / 4 * 32) as usize % entries.len();
+                    builder
+                        .push_block(BlockPosition::new(x, y, z), &entries[state])
+                        .unwrap();
+                }
+            }
+        }
+        builder.begin_source().unwrap();
+        let overlap = builder.register_palette(&palette[..1]).unwrap();
+        builder
+            .push_block(BlockPosition::new(-17, -16, -16), &overlap[0])
+            .unwrap();
+        builder.add_block_entities(2).unwrap();
+        for pos in [
+            (-16.75, -15.25, -16.5),
+            (-16.25, -15.75, -16.75),
+            (31.25, 0.75, -0.5),
+        ] {
+            builder
+                .push_entity(&Entity::new("minecraft:armor_stand".into(), pos))
+                .unwrap();
+        }
+        builder.finish()
+    }
+
+    let mut actual = crate::DecodedSchematic {
+        source: build(32),
+        warnings: Vec::new(),
+    };
+    let calls = std::cell::Cell::new(0);
+    let cancelled = actual.adapt_for_preview(|| {
+        calls.set(calls.get() + 1);
+        if calls.get() >= 5 {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(cancelled, Err("cancelled".into()));
+    assert_eq!(actual.source.chunk_size, Some(32));
+    assert_eq!(actual.adapt_for_preview(|| Ok(())).unwrap(), 16);
+    assert_eq!(actual.adapt_for_preview(|| Ok(())).unwrap(), 16);
+    let expected = build(16);
+    assert_eq!(actual.block_count(), expected.block_count());
+    assert_eq!(actual.block_entity_count(), expected.block_entity_count());
+    assert_eq!(actual.content_origin(), expected.content_origin());
+    assert_eq!(actual.content_dimensions(), expected.content_dimensions());
+    let actual = actual.source;
+    assert_eq!(actual.chunk_count(), expected.chunk_count());
+    for (index, &(coord, _, _)) in expected.chunks.iter().enumerate() {
+        assert_eq!(actual.chunks[index].0, coord);
+        assert_eq!(occupied(&actual, coord), occupied(&expected, coord));
+        let entities = |source: &CompactBlocks| {
+            source.chunks[index]
+                .2
+                .iter()
+                .map(|e| ((e.cell.x, e.cell.y, e.cell.z), e.offset, e.index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entities(&actual), entities(&expected));
+        let (min, max) = chunk_bounds(coord, 16);
+        let halo = |source: &CompactBlocks| {
+            source
+                .blocks_in(min.map(|v| v - 1), max.map(|v| v + 1))
+                .map(|(p, state)| ((p.x, p.y, p.z), state))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(halo(&actual), halo(&expected));
+    }
+}
+
+#[test]
 fn identical_entities_share_a_palette_entry_and_leave_block_bounds_alone() {
     let mut schematic = schematic(&[(0, 0, 0, "minecraft:stone")]);
     schematic.add_entity(Entity::new(

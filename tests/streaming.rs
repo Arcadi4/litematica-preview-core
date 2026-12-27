@@ -888,6 +888,56 @@ fn parallel_cancel_after_first_chunk_never_publishes_stale_work() {
 }
 
 #[test]
+fn preview_adaptation_keeps_solid_fills_and_sparse_variety_on_the_coarse_grid() {
+    use litematica_preview_core::decode_with_options;
+    use nucleation::formats::limits::DecodeLimits;
+
+    let names: Vec<_> = (0..64).map(|i| format!("test:state_{i}")).collect();
+    let mut palette: Vec<_> = names.iter().map(String::as_str).collect();
+    // Even a large registered palette says little about a solid fill.
+    let solid = region([32; 3], [0; 3], &palette, &[]);
+    palette.insert(0, "minecraft:air");
+    let scattered: Vec<_> = (0..8192).map(|i| (i * 16, i % 64 + 1)).collect();
+    let sparse = region([128, 32, 32], [0; 3], &palette, &scattered);
+    for input in [solid, sparse] {
+        let bytes = encoded(&root(vec![("main", input)]));
+        let mut source = decode_with_options(
+            &bytes,
+            &DecodeLimits::default(),
+            PreviewOptions {
+                chunk_size: Some(32),
+                ..PreviewOptions::default()
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(source.adapt_for_preview(|| Ok(())).unwrap(), 32);
+    }
+}
+
+#[test]
+fn preview_adaptation_rejects_other_source_grids() {
+    use litematica_preview_core::decode_with_options;
+    use nucleation::formats::limits::DecodeLimits;
+
+    let bytes = encoded(&single_block());
+    for chunk_size in [None, Some(64), Some(128), Some(256)] {
+        let mut source = decode_with_options(
+            &bytes,
+            &DecodeLimits::default(),
+            PreviewOptions {
+                chunk_size,
+                ..PreviewOptions::default()
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(source.adapt_for_preview(|| Ok(())).is_err());
+        assert_eq!(source.block_count(), 1);
+    }
+}
+
+#[test]
 fn pull_stream_cancellation_discards_prefetched_batches_before_publication() {
     use litematica_preview_core::{MeshStream, decode_with_options};
     use nucleation::formats::limits::DecodeLimits;
