@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read};
 
-use flate2::read::GzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use nucleation::block_entity::BlockEntity;
 use nucleation::formats::limits::DecodeLimits;
 use nucleation::meshing::player_heads::{self, PlayerProfile};
@@ -87,7 +87,7 @@ struct PreparedRegion {
 }
 
 struct Input<'a, F> {
-    reader: BufReader<GzDecoder<&'a [u8]>>,
+    reader: BufReader<MultiGzDecoder<&'a [u8]>>,
     limits: &'a DecodeLimits,
     current: &'a F,
     offset: usize,
@@ -98,7 +98,7 @@ struct Input<'a, F> {
 impl<'a, F: Fn() -> Result<(), String>> Input<'a, F> {
     fn new(data: &'a [u8], limits: &'a DecodeLimits, current: &'a F) -> Self {
         Self {
-            reader: BufReader::with_capacity(BUFFER_SIZE, GzDecoder::new(data)),
+            reader: BufReader::with_capacity(BUFFER_SIZE, MultiGzDecoder::new(data)),
             limits,
             current,
             offset: 0,
