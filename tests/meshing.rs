@@ -636,10 +636,12 @@ fn first_use_textures_are_delivered_once_across_batches() {
 
 #[test]
 fn remeshing_reuses_texture_ids_and_preserves_the_ordered_window() {
-    use litematica_preview_core::{MeshBatch, MeshStream, decode_with_options};
+    use litematica_preview_core::{Liquid, MeshBatch, MeshStream, decode_with_options};
     use nucleation::formats::limits::DecodeLimits;
 
-    fn draws(batch: &MeshBatch) -> impl Eq + std::fmt::Debug + '_ {
+    type Draw<'a> = (u32, u32, Option<Liquid>, Vec<[&'a [u8]; 3]>);
+
+    fn draws(batch: &MeshBatch) -> Vec<Draw<'_>> {
         support::assert_upload_ready(batch);
         let stride = batch.vertex_stride as usize;
         let mut draws = Vec::new();
@@ -669,7 +671,15 @@ fn remeshing_reuses_texture_ids_and_preserves_the_ordered_window() {
     let mut blocks: Vec<_> = (0..3)
         .flat_map(|x| (0..10).map(move |z| (x * 32, 0, z, "minecraft:stone")))
         .collect();
+    // Multiple planes per direction, including disjoint runs of blocks on
+    // the same plane. Both materials must blend over the water.
     blocks.push((2, 0, 0, "minecraft:water"));
+    for (x, block) in [(4, "minecraft:ice"), (10, "minecraft:white_stained_glass")] {
+        for z in [0, 1, 4] {
+            blocks.push((x, 0, z, block));
+            blocks.push((x + 2, 2, z, block));
+        }
+    }
     let data = nucleation::formats::litematic::to_litematic(&schematic(&blocks)).unwrap();
     let current = || Ok(());
     let source = decode_with_options(
@@ -687,8 +697,22 @@ fn remeshing_reuses_texture_ids_and_preserves_the_ordered_window() {
     assert_eq!(stream.chunk_bounds(0), Some(([-0.5; 3], [31.5; 3])));
     assert_eq!(stream.chunk_bounds(3), None);
     let first = stream.next(&current).unwrap().unwrap();
-    assert!(first.textures.iter().any(|texture| texture.repeat));
-    assert!(first.parts.iter().any(|part| part.alpha_mode == 2));
+    let mut blended = first.parts.iter().filter(|part| part.alpha_mode == 2);
+    assert_eq!(blended.next().unwrap().liquid, Some(Liquid::Water));
+    let repeats: Vec<_> = blended
+        .filter(|part| {
+            first
+                .textures
+                .iter()
+                .any(|texture| texture.index == part.texture_index && texture.repeat)
+        })
+        .collect();
+    assert_eq!(
+        repeats.len(),
+        2,
+        "ice and stained glass both use greedy tiles"
+    );
+    assert_ne!(repeats[0].texture_index, repeats[1].texture_index);
     assert!(stream.remesh(1, &current).is_err(), "pending, not emitted");
     assert_eq!(
         stream
@@ -697,14 +721,17 @@ fn remeshing_reuses_texture_ids_and_preserves_the_ordered_window() {
             .as_deref(),
         Some("cancelled")
     );
-    let rebuilt = stream.remesh(0, &current).unwrap();
-    assert_eq!(rebuilt.chunk_coord, first.chunk_coord);
-    assert_eq!(rebuilt.vertex_stride, first.vertex_stride);
-    assert_eq!(draws(&rebuilt), draws(&first));
-    assert_eq!(rebuilt.origin, first.origin);
-    assert_eq!(rebuilt.extent, first.extent);
-    assert!(rebuilt.textures.is_empty());
-    assert_eq!(rebuilt.info.texture_count, first.info.texture_count);
+    let original = draws(&first);
+    for _ in 0..3 {
+        let rebuilt = stream.remesh(0, &current).unwrap();
+        assert_eq!(rebuilt.chunk_coord, first.chunk_coord);
+        assert_eq!(rebuilt.vertex_stride, first.vertex_stride);
+        assert_eq!(draws(&rebuilt), original);
+        assert_eq!(rebuilt.origin, first.origin);
+        assert_eq!(rebuilt.extent, first.extent);
+        assert!(rebuilt.textures.is_empty());
+        assert_eq!(rebuilt.info.texture_count, first.info.texture_count);
+    }
     for x in 1..3 {
         let next = stream.next(&current).unwrap().unwrap();
         assert_eq!(next.chunk_coord, Some((x, 0, 0)));
