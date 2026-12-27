@@ -79,6 +79,15 @@ fn emission(block: &InputBlock) -> u8 {
     match id {
         "light" => number("level").unwrap_or(FULL).min(FULL),
         "redstone_ore" | "deepslate_redstone_ore" => lit(9),
+        "trial_spawner" => match property(block, "trial_spawner_state") {
+            Some("waiting_for_players") => 4,
+            Some("active" | "waiting_for_reward_ejection" | "ejecting_reward") => 8,
+            _ => 0,
+        },
+        "vault" => match property(block, "vault_state") {
+            Some("active" | "unlocking" | "ejecting") => 12,
+            _ => 6,
+        },
         "respawn_anchor" => match number("charges").unwrap_or(0) {
             0 => 0,
             charges => charges.min(4) * 4 - 1,
@@ -146,7 +155,10 @@ fn faces(block: &InputBlock) -> u8 {
             .unwrap_or(Direction::North)
     };
     match id {
-        "farmland" | "dirt_path" | "grass_path" | "snow" => face(Direction::Down),
+        "farmland" | "dirt_path" | "grass_path" | "snow" | "daylight_detector"
+        | "enchanting_table" | "lectern" | "stonecutter" | "end_portal_frame" => {
+            face(Direction::Down)
+        }
         "piston_head" => face(facing()),
         "piston" | "sticky_piston" if property(block, "extended") == Some("true") => {
             face(facing().opposite())
@@ -1075,6 +1087,52 @@ mod tests {
             block = block.with_property(*key, *value);
         }
         light_cell(&block)
+    }
+
+    #[test]
+    fn full_bottoms_stop_sky_and_torch_light_but_leave_the_top_lit() {
+        for name in [
+            "daylight_detector",
+            "enchanting_table",
+            "lectern",
+            "stonecutter",
+            "end_portal_frame",
+        ] {
+            let roof = state(&format!("minecraft:{name}"), &[]);
+            let grid = flood(
+                [0; 3],
+                [1, 3, 1],
+                &[(at(0, 1, 0), roof), (at(0, 2, 0), TORCH)],
+            );
+            assert_eq!(grid.at(at(0, 1, 0)), (13, 15), "{name}");
+            assert_eq!(grid.at(at(0, 0, 0)), (0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn trial_and_vault_light_follow_their_encounter_phase() {
+        for (name, phase, level) in [
+            ("trial_spawner", "inactive", 0u8),
+            ("trial_spawner", "waiting_for_players", 4),
+            ("trial_spawner", "active", 8),
+            ("trial_spawner", "waiting_for_reward_ejection", 8),
+            ("trial_spawner", "ejecting_reward", 8),
+            ("trial_spawner", "cooldown", 0),
+            ("vault", "inactive", 6),
+            ("vault", "active", 12),
+            ("vault", "unlocking", 12),
+            ("vault", "ejecting", 12),
+        ] {
+            let key = format!("{name}_state");
+            let source = state(&format!("minecraft:{name}"), &[(&key, phase)]);
+            let grid = flood([0; 3], [2, 1, 1], &[(at(0, 0, 0), source)]);
+            assert_eq!(grid.at(at(0, 0, 0)).0, level, "{name} {phase}");
+            assert_eq!(
+                grid.at(at(1, 0, 0)).0,
+                level.saturating_sub(1),
+                "{name} {phase}"
+            );
+        }
     }
 
     #[test]
