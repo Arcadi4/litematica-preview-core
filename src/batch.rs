@@ -490,6 +490,16 @@ impl BatchPacker {
         mesh: PreparedMesh,
         pack: Option<&ResourcePack>,
     ) -> Result<MeshBatch, String> {
+        self.pack_checked(mesh, pack, &|| Ok(()))
+    }
+
+    /// Publish first-use textures only if packing and the final cancellation check succeed.
+    pub(crate) fn pack_checked(
+        &mut self,
+        mesh: PreparedMesh,
+        pack: Option<&ResourcePack>,
+        current: &dyn Fn() -> Result<(), String>,
+    ) -> Result<MeshBatch, String> {
         let mut stats = PackStats::new();
         // Caps contribute to the box and storage, not the ordinary draw counts.
         let (vertex_count, index_count, part_count) = match &mesh.geometry {
@@ -563,27 +573,31 @@ impl BatchPacker {
                 ..PreviewInfo::default()
             },
         };
-        if !stats.is_empty()
-            && let Some(atlas) = &mut self.atlas
-            && !atlas.pixels.is_empty()
-        {
-            let pixels = std::mem::take(&mut atlas.pixels);
-            batch.textures.push(Texture {
-                index: 0,
-                width: atlas.width,
-                height: atlas.height,
-                pixels,
-                repeat: false,
-            });
-        }
+        let published = self.textures.len();
         match mesh.geometry {
-            PreparedGeometry::Classic(geometry) => self.pack_classic(&mut batch, geometry, pack)?,
+            PreparedGeometry::Classic(geometry) => self.pack_classic(&mut batch, geometry, pack),
             PreparedGeometry::Shaded { parts, caps } => {
                 batch.shaded_caps = caps.map(|caps| caps.within(min, extent));
-                self.pack_shaded(&mut batch, parts)?;
+                self.pack_shaded(&mut batch, parts)
             }
         }
-        batch.info.texture_count = count(self.textures.len() + 1)?;
+        .and_then(|()| {
+            batch.info.texture_count = count(self.textures.len() + 1)?;
+            current()
+        })
+        .inspect_err(|_| {
+            // IDs start at one and grow consecutively. Only failed batches
+            // that assigned new IDs need to scan the map.
+            if self.textures.len() > published {
+                self.textures
+                    .retain(|_, index| *index as usize <= published);
+            }
+        })?;
+        if !stats.is_empty()
+            && let Some(atlas) = self.atlas.take_if(|atlas| !atlas.pixels.is_empty())
+        {
+            batch.textures.insert(0, atlas);
+        }
         Ok(batch)
     }
 

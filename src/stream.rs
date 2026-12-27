@@ -17,8 +17,6 @@ use std::collections::VecDeque;
 pub struct MeshStream<'a> {
     chunks: ChunkMeshes<'a>,
     next_batch: usize,
-    // A packing error or late cancellation advances next without publishing.
-    unpublished: Vec<usize>,
     pending: VecDeque<PreparedMesh>,
     workers: usize,
     budget: Option<WorkBudget>,
@@ -83,7 +81,6 @@ impl<'a> MeshStream<'a> {
         Ok(Self {
             chunks,
             next_batch: 0,
-            unpublished: Vec::new(),
             pending: VecDeque::new(),
             workers,
             budget: None,
@@ -126,6 +123,8 @@ impl<'a> MeshStream<'a> {
         })
     }
 
+    /// Return the next batch in order. An error, including cancellation, leaves
+    /// the same index and its first-use textures available for a retry.
     pub fn next(
         &mut self,
         current: &impl Fn() -> Result<(), String>,
@@ -147,11 +146,13 @@ impl<'a> MeshStream<'a> {
             current()?;
             self.pending.pop_front().expect("nonempty mesh window")
         };
-        let index = self.next_batch;
+        let batch = self
+            .packer
+            .pack_checked(output, None, current)
+            // The consumed mesh must be regenerated before any queued successors.
+            .inspect_err(|_| self.pending.clear())?;
         self.next_batch += 1;
-        self.pack(output, current)
-            .map(Some)
-            .inspect_err(|_| self.unpublished.push(index))
+        Ok(Some(batch))
     }
 
     /// Rebuild geometry already emitted by `next`, without disturbing the
@@ -162,7 +163,7 @@ impl<'a> MeshStream<'a> {
         current: &impl Fn() -> Result<(), String>,
     ) -> Result<MeshBatch, String> {
         current()?;
-        if index >= self.next_batch || self.unpublished.binary_search(&index).is_ok() {
+        if index >= self.next_batch {
             return Err("Only a previously emitted mesh batch can be rebuilt.".into());
         }
         let mesh = if self.chunks.can_mesh_inline(index) {
@@ -174,17 +175,7 @@ impl<'a> MeshStream<'a> {
             mesh.expect("one mesh requested")
         };
         current()?;
-        self.pack(mesh, current)
-    }
-
-    fn pack(
-        &mut self,
-        output: PreparedMesh,
-        current: &impl Fn() -> Result<(), String>,
-    ) -> Result<MeshBatch, String> {
-        let batch = self.packer.pack(output)?;
-        current()?;
-        Ok(batch)
+        self.packer.pack_checked(mesh, None, current)
     }
 
     fn fill_window(&mut self, current: &impl Fn() -> Result<(), String>) -> Result<(), String> {
