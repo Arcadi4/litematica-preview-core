@@ -305,6 +305,64 @@ impl PreparedMesh {
         }
     }
 
+    /// Storage held before packing. The upload layout omits source attributes,
+    /// unused capacity, material images and the per-mesh copy of the atlas map.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        fn storage<T>(items: &Vec<T>) -> usize {
+            items.capacity() * size_of::<T>()
+        }
+
+        fn layer(mesh: &MeshLayer) -> usize {
+            storage(&mesh.positions)
+                + storage(&mesh.normals)
+                + storage(&mesh.uvs)
+                + storage(&mesh.colors)
+                + storage(&mesh.indices)
+        }
+
+        fn tagged(layers: &Vec<TaggedLayer>) -> usize {
+            storage(layers) + layers.iter().map(|tag| layer(&tag.layer)).sum::<usize>()
+        }
+
+        let mut bytes = size_of::<Self>();
+        match &self.geometry {
+            PreparedGeometry::Classic(mesh) => {
+                bytes += layer(&mesh.opaque) + layer(&mesh.lava) + layer(&mesh.cutout);
+                bytes += tagged(&mesh.transparent) + storage(&mesh.greedy_materials);
+                for material in &mesh.greedy_materials {
+                    bytes += material.texture_path.capacity() + material.texture_png.capacity();
+                    bytes += layer(&material.opaque) + tagged(&material.transparent);
+                }
+                bytes += storage(&mesh.caps);
+                for cap in &mesh.caps {
+                    bytes += layer(&cap.layer);
+                    if let Some(TextureKey::Block(path)) = &cap.texture {
+                        bytes += path.capacity();
+                    }
+                }
+                let atlas = &mesh.atlas;
+                // Allow for spare buckets and control bytes in the hash table.
+                let entry = size_of::<(String, schematic_mesher::atlas::AtlasRegion)>();
+                bytes += atlas.pixels.capacity() + atlas.regions.capacity() * 2 * entry;
+                bytes += atlas.regions.keys().map(String::capacity).sum::<usize>();
+            }
+            PreparedGeometry::Shaded { parts, caps } => {
+                bytes += storage(parts);
+                for part in parts {
+                    // ShaderLayer trims its vertices and still has float3 positions.
+                    let vertex = size_of::<[f32; 3]>() + crate::shaded_caps::SURFACE_STRIDE;
+                    bytes += part.layer.positions().len() * vertex + storage(&part.layer.indices);
+                    bytes += part.page.as_ref().map_or(0, String::capacity);
+                }
+                if let Some(caps) = caps {
+                    // byte_length counts used rows, models and faces, not growth slack.
+                    bytes += 2 * caps.byte_length();
+                }
+            }
+        }
+        bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn as_classic(&self) -> &ClassicGeometry {
         let PreparedGeometry::Classic(geometry) = &self.geometry else {

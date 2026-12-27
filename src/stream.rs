@@ -19,7 +19,13 @@ pub struct MeshStream<'a> {
     next_batch: usize,
     pending: VecDeque<PreparedMesh>,
     workers: usize,
+    budget: Option<WorkBudget>,
     packer: BatchPacker,
+}
+
+struct WorkBudget {
+    bytes: usize,
+    width: usize,
 }
 
 impl<'a> MeshStream<'a> {
@@ -77,12 +83,28 @@ impl<'a> MeshStream<'a> {
             next_batch: 0,
             pending: VecDeque::new(),
             workers,
+            budget: None,
             packer,
         })
     }
 
     pub fn batch_count(&self) -> usize {
         self.chunks.batch_count()
+    }
+
+    /// Limit newly prepared windows, not batches already queued or handed off.
+    /// Start with one substantial job, then grow up to the requested worker
+    /// count. Worker scratch and in-flight results can exceed the target; a
+    /// single oversized result always makes progress, even at zero bytes.
+    pub fn set_work_budget(&mut self, bytes: usize) {
+        if let Some(budget) = &mut self.budget {
+            if bytes < budget.bytes {
+                budget.width = 1;
+            }
+            budget.bytes = bytes;
+        } else {
+            self.budget = Some(WorkBudget { bytes, width: 1 });
+        }
     }
 
     /// The pack's normal and specular maps, laid out like the shared atlas. Each call rebuilds them.
@@ -129,26 +151,54 @@ impl<'a> MeshStream<'a> {
     }
 
     fn fill_window(&mut self, current: &impl Fn() -> Result<(), String>) -> Result<(), String> {
-        let end = self
-            .next_batch
-            .saturating_add(self.workers)
-            .min(self.chunks.batch_count());
+        let width = self.budget.as_ref().map_or(self.workers, |b| b.width);
+        let end = (self.next_batch + width).min(self.chunks.batch_count());
         // Reuse the empty queue, but publish it only after the entire window
         // succeeds. Cancellation or a panic must drop any partial results.
         let mut generated = std::mem::take(&mut self.pending);
         generated.reserve_exact(end - self.next_batch);
+        let mut peak = 0;
+        let mut retained = 0usize;
+        self.generate(
+            self.next_batch..end,
+            |output| {
+                if let Some(budget) = &self.budget {
+                    let bytes = output.retained_bytes();
+                    peak = peak.max(bytes);
+                    retained = retained.saturating_add(bytes);
+                    // Size is unknown until meshing. Keep an ordered prefix;
+                    // a sudden increase is retried in a smaller window.
+                    if !generated.is_empty() && retained > budget.bytes {
+                        return;
+                    }
+                }
+                generated.push_back(output);
+            },
+            current,
+        )?;
+        if let Some(budget) = &mut self.budget {
+            budget.width = (budget.bytes / peak).clamp(1, self.workers);
+        }
+        self.pending = generated;
+        Ok(())
+    }
+
+    fn generate(
+        &self,
+        indices: std::ops::Range<usize>,
+        mut receive: impl FnMut(PreparedMesh),
+        current: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         parallel::ordered(
-            (self.next_batch..end).map(Ok),
+            indices.map(Ok),
             self.workers,
             true,
             |index, _| self.chunks.mesh_at(index),
             |output| {
-                generated.push_back(output);
+                receive(output);
                 Ok(())
             },
             current,
-        )?;
-        self.pending = generated;
-        Ok(())
+        )
     }
 }
