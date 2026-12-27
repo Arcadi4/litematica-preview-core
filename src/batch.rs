@@ -641,13 +641,13 @@ impl BatchPacker {
                 class: part.class,
                 cap: false,
             };
-            append_geometry(
+            append_geometry::<SHADER_VERTEX_STRIDE>(
                 batch,
                 part.layer.positions(),
                 &part.layer.indices,
                 draw,
                 |i, bytes| {
-                    bytes.extend_from_slice(part.layer.surface(i));
+                    bytes.copy_from_slice(part.layer.surface(i));
                     Ok(())
                 },
             )?;
@@ -743,19 +743,27 @@ impl PackStats {
         if n > i32::MAX as usize
             || indices.len() > i32::MAX as usize
             || indices.len() % 3 != 0
-            || indices.iter().any(|&i| i as usize >= n)
+            || indices
+                .iter()
+                .copied()
+                .max()
+                .is_some_and(|i| i as usize >= n)
         {
             return Err(INVALID.into());
         }
+        let mut min = self.min;
+        let mut max = self.max;
         for position in positions {
+            if !(position[0].is_finite() & position[1].is_finite() & position[2].is_finite()) {
+                return Err(INVALID.into());
+            }
             for axis in 0..3 {
-                if !position[axis].is_finite() {
-                    return Err(INVALID.into());
-                }
-                self.min[axis] = self.min[axis].min(position[axis]);
-                self.max[axis] = self.max[axis].max(position[axis]);
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
             }
         }
+        self.min = min;
+        self.max = max;
         self.vertex_count = self.vertex_count.checked_add(n).ok_or(INVALID)?;
         self.index_count = self.index_count.checked_add(indices.len()).ok_or(INVALID)?;
         self.part_count += 1;
@@ -828,13 +836,24 @@ impl Quantizer {
         } else {
             delta / self.extent[axis]
         };
-        ((normalized.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes()
+        // Float-to-unsigned casts saturate at both ends of the UNORM range.
+        ((normalized * 65535.0).round() as u16).to_le_bytes()
     }
 }
 
 #[inline]
 pub(crate) fn unorm8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    (value * 255.0).round() as u8
+}
+
+#[inline]
+fn write_uv(bytes: &mut [u8; 16], uv: [f32; 2]) -> Result<(), String> {
+    if !(uv[0].is_finite() & uv[1].is_finite()) {
+        return Err(INVALID.into());
+    }
+    bytes[..4].copy_from_slice(&uv[0].to_le_bytes());
+    bytes[4..8].copy_from_slice(&uv[1].to_le_bytes());
+    Ok(())
 }
 
 /// UV, normal and color have the same representation in all three layouts.
@@ -844,15 +863,11 @@ pub(crate) fn encode_material(
     normal: [f32; 3],
     color: [f32; 4],
 ) -> Result<[u8; 16], String> {
-    if !uv.into_iter().all(f32::is_finite)
-        || !normal.into_iter().all(f32::is_finite)
-        || !color.into_iter().all(f32::is_finite)
-    {
+    if !normal.into_iter().all(f32::is_finite) || !color.into_iter().all(f32::is_finite) {
         return Err(INVALID.into());
     }
     let mut bytes = [0; 16];
-    bytes[..4].copy_from_slice(&uv[0].to_le_bytes());
-    bytes[4..8].copy_from_slice(&uv[1].to_le_bytes());
+    write_uv(&mut bytes, uv)?;
     let normal = normal.map(|value| (value.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
     bytes[8..11].copy_from_slice(&normal);
     bytes[12..].copy_from_slice(&color.map(unorm8));
@@ -913,59 +928,72 @@ fn append_layer(
         class: PartClass::Terrain,
         cap,
     };
-    append_geometry(
-        batch,
-        layer.positions.iter(),
-        &layer.indices,
-        draw,
-        |i, bytes| {
-            let material = encode_material(layer.uvs[i], layer.normals[i], layer.colors[i])?;
-            bytes.extend_from_slice(&material);
-            Ok(())
-        },
-    )
+    // Adjacent corners often share a normal and tint, but not their UVs.
+    let mut previous = None;
+    let mut material = [0; 16];
+    let surface = |i: usize, bytes: &mut [u8]| {
+        let key = (layer.normals[i], layer.colors[i]);
+        if previous == Some(key) {
+            write_uv(&mut material, layer.uvs[i])?;
+        } else {
+            material = encode_material(layer.uvs[i], key.0, key.1)?;
+            previous = Some(key);
+        }
+        bytes.copy_from_slice(&material);
+        Ok(())
+    };
+    let positions = layer.positions.iter();
+    if batch.vertex_stride == WIDE_VERTEX_STRIDE as u32 {
+        append_geometry::<WIDE_VERTEX_STRIDE>(batch, positions, &layer.indices, draw, surface)
+    } else {
+        append_geometry::<VERTEX_STRIDE>(batch, positions, &layer.indices, draw, surface)
+    }
 }
 
-fn append_geometry<'a>(
+fn append_geometry<'a, const STRIDE: usize>(
     batch: &mut MeshBatch,
     positions: impl ExactSizeIterator<Item = &'a [f32; 3]>,
     indices: &[u32],
     draw: Draw,
-    surface: impl Fn(usize, &mut Vec<u8>) -> Result<(), String>,
+    mut surface: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let vertex_count = positions.len();
     let vertex_offset = batch.geometry.len();
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let quantizer = Quantizer::new(batch.origin, batch.extent);
+    let mut bytes = [0; STRIDE];
     for (i, vertex) in positions.enumerate() {
         for (axis, position) in vertex.iter().enumerate() {
             min[axis] = min[axis].min(*position);
             max[axis] = max[axis].max(*position);
         }
-        if batch.vertex_stride != WIDE_VERTEX_STRIDE as u32 {
-            for (axis, &position) in vertex.iter().enumerate() {
-                let encoded = quantizer.encode(axis, position);
-                batch.geometry.extend_from_slice(&encoded);
+        let attributes = if STRIDE == WIDE_VERTEX_STRIDE {
+            for (axis, position) in vertex.iter().enumerate() {
+                bytes[axis * 4..][..4].copy_from_slice(&position.to_le_bytes());
             }
-            batch.geometry.extend_from_slice(&0u16.to_le_bytes());
+            &mut bytes[12..]
         } else {
-            for position in vertex {
-                batch.geometry.extend_from_slice(&position.to_le_bytes());
+            for (axis, &position) in vertex.iter().enumerate() {
+                bytes[axis * 2..][..2].copy_from_slice(&quantizer.encode(axis, position));
             }
-        }
-        surface(i, &mut batch.geometry)?;
+            &mut bytes[8..]
+        };
+        surface(i, attributes)?;
+        batch.geometry.extend_from_slice(&bytes);
     }
     let index_offset = batch.geometry.len();
     let index_size = index_size(vertex_count);
-    for &index in indices {
-        if index_size == 2 {
-            batch
-                .geometry
-                .extend_from_slice(&(index as u16).to_le_bytes());
-        } else {
-            batch.geometry.extend_from_slice(&index.to_le_bytes());
-        }
+    if index_size == 2 {
+        batch.geometry.extend(
+            indices
+                .iter()
+                .flat_map(|&index| (index as u16).to_le_bytes()),
+        );
+    } else {
+        batch
+            .geometry
+            .extend(indices.iter().flat_map(|index| index.to_le_bytes()));
     }
     batch.geometry.resize((batch.geometry.len() + 3) & !3, 0);
     batch.parts.push(MeshPart {

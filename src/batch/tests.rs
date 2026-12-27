@@ -176,6 +176,27 @@ fn a_flat_axis_decodes_to_its_origin_exactly() {
 }
 
 #[test]
+fn adjacent_corners_keep_independent_uvs_normals_and_tints() {
+    for limit in [f32::INFINITY, 0.0] {
+        let mut mesh = layer(4, 2, 2.0);
+        mesh.uvs[1] = [-0.0, 1.25];
+        mesh.normals[2] = [-1.5, 0.5, 0.0];
+        mesh.normals[3] = mesh.normals[2];
+        mesh.colors[3] = [-1.0, 2.0, 0.5, 1.0];
+        let batch = packer(limit).pack(output(mesh, Vec::new(), None)).unwrap();
+        let material = |corner: usize| {
+            let end = (corner + 1) * batch.vertex_stride as usize;
+            &batch.geometry[end - 16..end]
+        };
+        assert_eq!(&material(1)[..4], &(-0.0f32).to_le_bytes());
+        assert_eq!(&material(1)[4..8], &1.25f32.to_le_bytes());
+        assert_eq!(&material(1)[8..], &[0, 127, 0, 0, 255, 128, 64, 255]);
+        assert_eq!(&material(2)[8..], &[129, 64, 0, 0, 255, 128, 64, 255]);
+        assert_eq!(&material(3)[8..], &[129, 64, 0, 0, 0, 255, 128, 255]);
+    }
+}
+
+#[test]
 fn nonfinite_and_malformed_attributes_are_rejected() {
     let cases: Vec<(&str, MeshLayer)> = vec![
         ("nan position", {
