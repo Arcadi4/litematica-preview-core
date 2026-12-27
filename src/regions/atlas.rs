@@ -20,8 +20,23 @@ pub struct PackAtlas {
 impl PackAtlas {
     /// Build an atlas covering every model the pack's blockstates declare.
     /// One representative state per model keeps the discovery pass bounded.
+    /// The exhaustive pass includes normal and specular textures to preserve
+    /// the original atlas pixels and UVs. See [`Self::build_for_shaders`] for
+    /// a smaller color atlas.
     pub fn build(pack: &ResourcePackSource, max_side: u32) -> Result<Self, String> {
         Self::build_for_states(pack, &pack_states(pack), max_side)
+    }
+
+    /// Like [`Self::build`], but omit `_n` and `_s` companions from the color
+    /// atlas unless a pack model references them as colors. The maps remain
+    /// available through [`Self::material_maps`].
+    pub fn build_for_shaders(pack: &ResourcePackSource, max_side: u32) -> Result<Self, String> {
+        pack_atlas(
+            pack,
+            &pack_states(pack),
+            max_side,
+            meshing::atlas::shader_color_filter(pack.pack()),
+        )
     }
 
     /// Build an atlas covering `states`. A state whose model cannot be
@@ -35,14 +50,7 @@ impl PackAtlas {
         states: &[BlockState],
         max_side: u32,
     ) -> Result<Self, String> {
-        let mut atlas = pack_atlas(pack, states, max_side)?;
-        let font = meshing::sign_board::Metrics::load(pack.pack(), &atlas);
-        let pixels = std::mem::take(&mut atlas.pixels);
-        Ok(Self {
-            font,
-            atlas,
-            pixels: Some(pixels),
-        })
+        pack_atlas(pack, states, max_side, |_| true)
     }
 
     #[cfg(test)]
@@ -78,19 +86,18 @@ fn pack_atlas(
     pack: &ResourcePackSource,
     states: &[BlockState],
     max_side: u32,
-) -> Result<TextureAtlas, String> {
+    include: impl Fn(&str) -> bool,
+) -> Result<PackAtlas, String> {
     let mut config = meshing::mesher_config(&crate::mesh_config());
     config.atlas_max_size = max_side;
     let mut tiles = meshing::atlas::TileSet::new(pack.pack(), &config)?;
-    // Every block-model, entity and particle texture is addressable even when
-    // no discovered state happens to reference it. Normal and specular maps
-    // belong to their base tile instead.
+    // Regions loaded later can use textures no representative state selected.
     for name in pack.list_textures() {
         let bare = name.strip_prefix("minecraft:").unwrap_or(&name);
         if (bare.starts_with("block/")
             || bare.starts_with("entity/")
             || bare.starts_with("particle/"))
-            && !meshing::atlas::is_material_map(pack.pack(), &name)
+            && include(bare)
         {
             tiles.add_extra_texture(pack.pack(), &name);
         }
@@ -106,8 +113,15 @@ fn pack_atlas(
     // Signs decoded later draw glyphs from this page, so it is unconditional.
     tiles.add_font(pack.pack());
     tiles.fit(max_side);
-    tiles.pack(max_side).map_err(|error| {
+    let mut atlas = tiles.pack(max_side).map_err(|error| {
         format!("The texture pack is too large for world streaming at {max_side} pixels: {error}")
+    })?;
+    let font = meshing::sign_board::Metrics::load(pack.pack(), &atlas);
+    let pixels = std::mem::take(&mut atlas.pixels);
+    Ok(PackAtlas {
+        font,
+        atlas,
+        pixels: Some(pixels),
     })
 }
 
@@ -229,6 +243,7 @@ fn variant_models(value: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use schematic_mesher::resource_pack::TextureData;
 
     fn builtin() -> Option<ResourcePackSource> {
         let pack = ResourcePackSource::builtin_procedural();
@@ -238,6 +253,14 @@ mod tests {
     fn region(atlas: &TextureAtlas, key: &str) -> [f32; 4] {
         let region = atlas.get_region(key).expect(key);
         [region.u_min, region.v_min, region.u_max, region.v_max]
+    }
+
+    fn texel(atlas: &PackAtlas, texture: &Texture, path: &str) -> [u8; 4] {
+        let [left, top, ..] = region(atlas.atlas(), path);
+        let x = (left * texture.width as f32) as usize;
+        let y = (top * texture.height as f32) as usize;
+        let offset = (y * texture.width as usize + x) * 4;
+        texture.pixels[offset..offset + 4].try_into().unwrap()
     }
 
     #[test]
@@ -342,9 +365,102 @@ mod tests {
     }
 
     #[test]
-    fn material_maps_stay_out_of_the_block_atlas() {
-        use schematic_mesher::resource_pack::TextureData;
+    fn classic_builders_preserve_exhaustive_pixels_and_uvs() {
+        // Legacy layout: the missing tile first, then 16x16 textures in key
+        // order with a one-pixel border. Start with just the sentinel.
+        let empty = ResourcePackSource::from_resource_pack(schematic_mesher::ResourcePack::new());
+        let mut expected = PackAtlas::build(&empty, 64)
+            .unwrap()
+            .take_texture()
+            .unwrap();
+        let tiles = [
+            ("block/stone", 10u8, 18, 0),
+            ("block/stone_n", 20, 36, 0),
+            ("block/stone_s", 30, 0, 18),
+            ("entity/test", 40, 18, 18),
+            ("entity/test_s", 50, 36, 18),
+            ("particle/test", 60, 0, 36),
+            ("particle/test_n", 70, 18, 36),
+        ];
+        let mut raw = schematic_mesher::ResourcePack::new();
+        for (path, value, x, y) in tiles {
+            raw.add_texture(
+                "minecraft",
+                path,
+                TextureData::new(16, 16, vec![value; 1024]),
+            );
+            for row in y..y + 18 {
+                let offset = (row * 64 + x) * 4;
+                expected.pixels[offset..offset + 18 * 4].fill(value);
+            }
+        }
+        raw.add_texture("minecraft", "item/test", TextureData::placeholder());
+        let pack = ResourcePackSource::from_resource_pack(raw);
+        for mut atlas in [
+            PackAtlas::build(&pack, 64).unwrap(),
+            PackAtlas::build_for_states(&pack, &[], 64).unwrap(),
+        ] {
+            let texture = atlas.take_texture().unwrap();
+            assert_eq!((texture.width, texture.height), (64, 64));
+            assert_eq!(texture.pixels, expected.pixels);
+            for (path, _, x, y) in tiles {
+                let uv = [x + 1, y + 1, x + 17, y + 17].map(|n| n as f32 / 64.0);
+                assert_eq!(region(atlas.atlas(), path), uv, "{path}");
+                assert_eq!(region(atlas.atlas(), &format!("minecraft:{path}")), uv);
+            }
+            let maps = atlas.material_maps(&pack);
+            assert_eq!(texel(&atlas, &maps.normal.unwrap(), "block/stone"), [20; 4]);
+            assert_eq!(
+                texel(&atlas, &maps.specular.unwrap(), "block/stone"),
+                [30; 4]
+            );
+        }
+    }
 
+    #[test]
+    fn shader_atlas_keeps_suffix_colors_from_unselected_multipart_models() {
+        let mut pack =
+            ResourcePackSource::from_resource_pack(schematic_mesher::ResourcePack::new());
+        pack.add_blockstate_json(
+            "minecraft:pipe",
+            r#"{"multipart":[{"when":{"AND":[{"facing":"north"},{"powered":"true"}]},
+                "apply":[{"model":"block/north"},{"model":"block/south"}]}]}"#,
+        )
+        .unwrap();
+        pack.add_model_json(
+            "minecraft:block/north",
+            r##"{"textures":{"north":"minecraft:block/pipe_n"},"elements":[
+                {"from":[0,0,0],"to":[16,16,16],"faces":{
+                    "north":{"texture":"#north"},"up":{"texture":"block/pipe"}}}]}"##,
+        )
+        .unwrap();
+        pack.add_model_json(
+            "minecraft:block/south",
+            r#"{"elements":[{"from":[0,0,0],"to":[16,16,16],
+                "faces":{"south":{"texture":"block/pipe_s"}}}]}"#,
+        )
+        .unwrap();
+        let colors = [
+            ("block/pipe", 10u8),
+            ("block/pipe_n", 20),
+            ("block/pipe_s", 30),
+        ];
+        for (path, value) in colors {
+            pack.add_texture(&format!("minecraft:{path}"), 16, 16, vec![value; 1024])
+                .unwrap();
+        }
+        let mut atlas = PackAtlas::build_for_shaders(&pack, 64).unwrap();
+        let texture = atlas.take_texture().unwrap();
+        for (path, value) in colors {
+            assert_eq!(texel(&atlas, &texture, path), [value; 4], "{path}");
+        }
+        let maps = atlas.material_maps(&pack);
+        assert!(maps.normal.is_none());
+        assert!(maps.specular.is_none());
+    }
+
+    #[test]
+    fn shader_atlas_omits_material_maps_but_keeps_unpaired_suffixes() {
         let mut raw = schematic_mesher::ResourcePack::new();
         for (path, value) in [
             ("block/stone", 10u8),
@@ -356,7 +472,7 @@ mod tests {
             raw.add_texture("minecraft", path, texture);
         }
         let pack = ResourcePackSource::from_resource_pack(raw);
-        let mut atlas = PackAtlas::build_for_states(&pack, &[], 1_024).unwrap();
+        let mut atlas = PackAtlas::build_for_shaders(&pack, 1_024).unwrap();
         assert!(atlas.atlas().contains("block/stone"));
         assert!(!atlas.atlas().contains("block/stone_n"));
         assert!(!atlas.atlas().contains("block/stone_s"));
@@ -367,14 +483,37 @@ mod tests {
 
         atlas.take_texture().expect("first-use pixels");
         let maps = atlas.material_maps(&pack);
-        let [left, top, ..] = region(atlas.atlas(), "block/stone");
         for (map, value) in [(maps.normal, 20u8), (maps.specular, 30)] {
             let map = map.expect("the pack has this map");
-            let x = (left * map.width as f32) as usize;
-            let y = (top * map.height as f32) as usize;
-            let offset = (y * map.width as usize + x) * 4;
-            assert_eq!(map.pixels[offset..offset + 4], [value; 4]);
+            assert_eq!(texel(&atlas, &map, "block/stone"), [value; 4]);
         }
+    }
+
+    #[test]
+    fn empty_animation_frames_leave_their_map_flat_without_losing_other_maps() {
+        use schematic_mesher::resource_pack::texture::{load_texture_from_bytes, parse_mcmeta};
+
+        let png = TextureData::new(16, 32, vec![1; 16 * 32 * 4])
+            .to_png()
+            .unwrap();
+        let mut animated = load_texture_from_bytes(&png).unwrap();
+        animated.apply_mcmeta(parse_mcmeta(r#"{"animation":{"height":0}}"#).unwrap());
+        let mut raw = schematic_mesher::ResourcePack::new();
+        raw.add_texture("minecraft", "block/bad", animated);
+        for (path, value) in [("block/bad_n", 2u8), ("block/good", 3), ("block/good_n", 4)] {
+            raw.add_texture(
+                "minecraft",
+                path,
+                TextureData::new(16, 16, vec![value; 1024]),
+            );
+        }
+        let pack = ResourcePackSource::from_resource_pack(raw);
+        let atlas = PackAtlas::build_for_shaders(&pack, 64).unwrap();
+        let [_, top, _, bottom] = region(atlas.atlas(), "block/bad");
+        assert_eq!(top, bottom);
+        let normal = atlas.material_maps(&pack).normal.unwrap();
+        assert_eq!(texel(&atlas, &normal, "block/bad"), [128, 128, 255, 255]);
+        assert_eq!(texel(&atlas, &normal, "block/good"), [4; 4]);
     }
 
     #[test]

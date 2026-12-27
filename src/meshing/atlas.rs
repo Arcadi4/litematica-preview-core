@@ -398,12 +398,62 @@ const SPECULAR_SUFFIX: &str = "_s";
 const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 const FLAT_SPECULAR: [u8; 4] = [0; 4];
 
-/// Whether `path` is the normal or specular map of another texture in `pack`.
-/// A texture that merely ends in `_n` or `_s` has no base and is not a map.
-pub(crate) fn is_material_map(pack: &ResourcePack, path: &str) -> bool {
+fn bare(path: &str) -> &str {
+    path.strip_prefix("minecraft:").unwrap_or(path)
+}
+
+fn material_base(path: &str) -> Option<&str> {
     path.strip_suffix(NORMAL_SUFFIX)
         .or_else(|| path.strip_suffix(SPECULAR_SUFFIX))
-        .is_some_and(|base| pack.get_texture(base).is_some())
+}
+
+/// An explicit model reference takes precedence over the suffix convention.
+/// Scan declarations and literal face paths, not just the models selected by
+/// representative states: weighted variants and multipart cases can differ.
+fn suffix_colors(pack: &ResourcePack) -> HashSet<&str> {
+    let mut colors = HashSet::new();
+    for model in pack.models.values().flat_map(|models| models.values()) {
+        let faces = model
+            .elements
+            .iter()
+            .flat_map(|element| element.faces.values())
+            .map(|face| &face.texture);
+        for path in model.textures.values().chain(faces) {
+            let path = bare(path);
+            if !path.starts_with('#') && material_base(path).is_some() {
+                colors.insert(path);
+            }
+        }
+    }
+    colors
+}
+
+/// Filter the exhaustive region pass only. Discovery still adds all the tiles
+/// the mesher actually uses, including generated textures.
+pub(crate) fn shader_color_filter(pack: &ResourcePack) -> impl Fn(&str) -> bool {
+    let colors = suffix_colors(pack);
+    move |path| {
+        material_base(path)
+            .is_none_or(|base| colors.contains(path) || pack.get_texture(base).is_none())
+    }
+}
+
+/// `ResourcePackSource` in nucleation 0.22 aliases the color, but not its
+/// companions. Keep the same source order after trying the exact map name.
+fn material_aliases(path: &str) -> &[&str] {
+    match path {
+        "entity/armorstand/wood" => &["entity/armorstand/armorstand"],
+        "entity/minecart" => &["entity/minecart/minecart"],
+        "entity/pig/temperate_pig" => &["entity/pig/pig_temperate", "entity/pig/pig"],
+        "entity/cow/temperate_cow" => &["entity/cow/cow_temperate", "entity/cow/cow"],
+        "entity/chicken/temperate_chicken" => {
+            &["entity/chicken/chicken_temperate", "entity/chicken/chicken"]
+        }
+        "entity/cat/tabby" => &["entity/cat/cat_tabby"],
+        "entity/bat" => &["entity/bat/bat"],
+        "entity/blaze" => &["entity/blaze/blaze"],
+        _ => &[],
+    }
 }
 
 /// Build the maps matching `atlas`, whose own pixels are not needed.
@@ -416,31 +466,50 @@ pub(crate) fn material_maps(pack: &ResourcePack, atlas: &TextureAtlas) -> Materi
             (region.v_min * atlas.height as f32) as u32,
         ]
     };
-    // Packing starts in the atlas corner, so the leftmost tile is inset by
-    // exactly the padding.
-    let padding = atlas
-        .regions
-        .values()
-        .map(|region| corner(region)[0])
-        .min()
-        .unwrap_or(0);
-    // Several keys can address one tile. Unresolved references alias the
-    // missing sentinel, which must stay flat even if a stray map matches them.
-    let mut visited: HashSet<[u32; 2]> = missing_region(atlas).map(corner).into_iter().collect();
-    let mut normal = None;
-    let mut specular = None;
+    let sentinel = missing_region(atlas).map(corner);
+    let mut padding = atlas.width;
+    let mut tiles = Vec::with_capacity(atlas.regions.len());
     for (path, region) in &atlas.regions {
+        let path = bare(path);
         let [left, top] = corner(region);
-        if path.starts_with('_') || !visited.insert([left, top]) {
+        // The leftmost tile is inset by exactly the atlas padding.
+        padding = padding.min(left);
+        if path.starts_with('_') || Some([left, top]) == sentinel {
             continue;
         }
         let width = (region.u_max * atlas.width as f32) as u32 - left;
         let height = (region.v_max * atlas.height as f32) as u32 - top;
+        // Malformed animation metadata can leave an empty first frame.
+        // Padding still visits texels, for which resampling is undefined.
+        if width != 0 && height != 0 {
+            tiles.push(([left, top, width, height], path));
+        }
+    }
+
+    // Several names can share a rectangle. Try every direct name before
+    // fallbacks, breaking ties by name, independently for each channel.
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut key = String::new();
+    let mut colors = None;
+    let mut normal = None;
+    let mut specular = None;
+    for tile in tiles.chunk_by(|a, b| a.0 == b.0) {
+        let [left, top, width, height] = tile[0].0;
         for (suffix, flat, pixels) in [
             (NORMAL_SUFFIX, FLAT_NORMAL, &mut normal),
             (SPECULAR_SUFFIX, FLAT_SPECULAR, &mut specular),
         ] {
-            let Some(map) = pack.get_texture(&format!("{path}{suffix}")) else {
+            let names = tile.iter().map(|&(_, path)| path);
+            let aliases = names.clone().flat_map(material_aliases).copied();
+            let Some(map) = names.chain(aliases).find_map(|base| {
+                key.clear();
+                key.push_str(base);
+                key.push_str(suffix);
+                let map = pack.get_texture(&key)?;
+                let colors = colors.get_or_insert_with(|| suffix_colors(pack));
+                (!colors.contains(key.as_str())).then_some(map)
+            }) else {
                 continue;
             };
             let map = if map.is_animated {
@@ -597,6 +666,63 @@ mod tests {
         let maps = material_maps(&pack, &atlas);
         assert!(maps.normal.is_none());
         assert!(maps.specular.is_none());
+    }
+
+    #[test]
+    fn renamed_entity_maps_follow_the_pack_source_unless_overridden() {
+        let mut raw = ResourcePack::new();
+        for (path, blue) in [
+            ("entity/cow/cow_temperate", 0),
+            ("entity/cow/cow_temperate_n", 1),
+            ("entity/cow/cow_n", 2),
+            ("entity/cow/cow_temperate_s", 3),
+            ("entity/cow/temperate_cow_s", 4),
+            ("entity/chicken/chicken", 0),
+            ("entity/chicken/chicken_s", 5),
+        ] {
+            raw.add_texture("minecraft", path, coordinates(16, blue));
+        }
+        let pack = nucleation::meshing::ResourcePackSource::from_resource_pack(raw);
+        let cow = "minecraft:entity/cow/temperate_cow";
+        let chicken = "entity/chicken/temperate_chicken";
+        let tiles = [cow, chicken]
+            .into_iter()
+            .map(|path| {
+                let color = pack.pack().get_texture(path).unwrap().first_frame();
+                (path.to_owned(), color)
+            })
+            .collect();
+        let atlas = pack_tiles(tiles, 64, 1).unwrap();
+        let maps = material_maps(pack.pack(), &atlas);
+        let cow = atlas.get_region(cow).unwrap();
+        let chicken = atlas.get_region(chicken).unwrap();
+        let normal = maps.normal.unwrap();
+        let specular = maps.specular.unwrap();
+        assert_eq!(pixel(&normal, cow, 3, 7), [3, 7, 1, 255]);
+        assert_eq!(pixel(&specular, cow, 3, 7), [3, 7, 4, 255]);
+        assert_eq!(pixel(&specular, chicken, 3, 7), [3, 7, 5, 255]);
+    }
+
+    #[test]
+    fn shared_tiles_choose_each_map_by_direct_name_then_lexical_order() {
+        let mut pack = ResourcePack::new();
+        for (path, blue) in [
+            ("entity/cow/cow_temperate_n", 1),
+            ("particle/z_n", 2),
+            ("particle/a_s", 3),
+            ("particle/b_s", 4),
+        ] {
+            pack.add_texture("minecraft", path, coordinates(16, blue));
+        }
+        let cow = "entity/cow/temperate_cow";
+        let mut atlas = pack_tiles(vec![(cow.into(), coordinates(16, 0))], 64, 1).unwrap();
+        let tile = *atlas.get_region(cow).unwrap();
+        for alias in ["particle/b", "particle/z", "particle/a"] {
+            atlas.regions.insert(alias.into(), tile);
+        }
+        let maps = material_maps(&pack, &atlas);
+        assert_eq!(pixel(&maps.normal.unwrap(), &tile, 5, 8), [5, 8, 2, 255]);
+        assert_eq!(pixel(&maps.specular.unwrap(), &tile, 5, 8), [5, 8, 3, 255]);
     }
 
     #[test]

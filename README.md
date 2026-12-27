@@ -150,7 +150,14 @@ include them with `caps: true`, through `open_columns` only.
 
 Light comes from the blocks, not from light saved in a world. `material_maps`
 on `MeshStream` and `PackAtlas` returns the pack's normal and specular textures,
-laid out like the atlas.
+laid out like the atlas. For regions, call `material_maps` before passing the
+atlas to the session.
+
+`PackAtlas::build` and `PackAtlas::build_for_states` keep the original texture
+layout, including `_n` and `_s` tiles. To save space, use
+`PackAtlas::build_for_shaders` instead of `PackAtlas::build`. It omits normal
+and specular companions from the color atlas unless a model uses them as
+colors. Setting `RegionSessionOptions::rules` does not change the atlas.
 
 ### Textures
 
