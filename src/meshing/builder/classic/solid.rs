@@ -17,27 +17,47 @@ pub(super) fn build(
     if blocks.len() < 256 || selected.clone().next().is_none() {
         return Ok(None);
     }
+    // Reject diverse passes before the mesher encodes any material PNGs.
+    // Slot zero is air or a block drawn by another pass.
+    const MAX_SAMPLES: usize = 256;
+    let mut slots = vec![0u16; passes.palette.len()];
+    let mut distinct = 0;
+    let mut repeats = [0usize; MAX_SAMPLES + 1];
+    let mut count = 0;
+    for (_, state) in selected.clone() {
+        count += 1;
+        let slot = &mut slots[state as usize];
+        if *slot == 0 {
+            if distinct == MAX_SAMPLES || passes.plain(state as usize).is_some() {
+                return Ok(None);
+            }
+            distinct += 1;
+            *slot = distinct as u16;
+        } else {
+            repeats[usize::from(*slot)] += 1;
+        }
+    }
+    let limit = (count / 2).min(MAX_SAMPLES);
+    if distinct > limit {
+        return Ok(None);
+    }
     let Some(mut grid) = Grid::new(blocks) else {
         return Ok(None);
     };
-    let mut slots = vec![0u16; passes.palette.len()];
-    let mut models: Vec<Model> = Vec::new();
-    // Limit scratch for high-diversity chunks and for models that must be
-    // built afresh at every placement. Slot zero is air or another pass.
-    let limit = (blocks.len() / 4).min(256);
+    let mut reusable = [0u16; MAX_SAMPLES + 1];
+    let mut required = distinct;
+    let mut models: Vec<Model> = Vec::with_capacity(distinct);
     for (p, state) in selected.clone() {
         let cell = grid.index(p);
         if grid.cells[cell] != 0 {
             return Ok(None);
         }
-        let slot = &mut slots[state as usize];
+        let id = usize::from(slots[state as usize]);
+        let slot = &mut reusable[id];
         if *slot != 0 {
             grid.cells[cell] = *slot;
             models[usize::from(*slot - 1)].count += 1;
             continue;
-        }
-        if models.len() == limit || passes.plain(state as usize).is_some() {
-            return Ok(None);
         }
         let block = passes.block(false, state as usize);
         let mut model = Model::sample(passes, pass, block, p, atlas)?;
@@ -51,6 +71,11 @@ pub(super) fn build(
             return Ok(None);
         }
         if !model.local {
+            // A position-dependent state needs one sample per placement.
+            required += std::mem::take(&mut repeats[id]);
+            if required > limit {
+                return Ok(None);
+            }
             // Only the greedy faces have exact half-cell bounds in world space.
             for material in &mut model.output.materials {
                 translate_layer(&mut material.opaque, [p.x, p.y, p.z].map(|v| -(v as f32)));
