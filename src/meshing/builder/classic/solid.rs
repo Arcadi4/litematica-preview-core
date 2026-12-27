@@ -628,6 +628,26 @@ mod tests {
     }
 
     #[test]
+    fn high_resolution_tile_shared_by_distinct_states_matches_the_full_builder() {
+        let mut pack = test_pack();
+        let pixels = (0..128u32.pow(2))
+            .flat_map(|i| [i as u8, (i >> 7) as u8, (i * 31) as u8, 255])
+            .collect();
+        pack.pack_mut().add_texture(
+            "minecraft",
+            "block/stone",
+            TextureData::new(128, 128, pixels),
+        );
+        let palette: Vec<_> = (0..64)
+            .map(|i| InputBlock::new("minecraft:stone").with_property("variant", &i.to_string()))
+            .collect();
+        let blocks: Vec<_> = (0..256)
+            .map(|i| (BlockPosition::new(i % 16 - 8, 0, i / 16), (i % 64) as u32))
+            .collect();
+        compare(pack.pack(), &palette, &blocks, true);
+    }
+
+    #[test]
     fn mixed_cube_faces_match_full_builder_across_holes_and_negative_coordinates() {
         let mut pack = test_pack();
         let models = pack.pack_mut().models.get_mut("minecraft").unwrap();
