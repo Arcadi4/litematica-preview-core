@@ -10,7 +10,7 @@ use crate::batch::PreparedMesh;
 use crate::meshing::{
     self, EntityInstance,
     builder::{self, MeshParams, Shading, StateMesher, StateShading, Wet},
-    light::{Light, LightGrid, REACH, SkyTops},
+    light::{self, Light, LightCell, LightGrid, Sky},
 };
 use crate::shading::{BlockRule, ShaderRules};
 
@@ -96,39 +96,27 @@ impl SessionShading {
         Ok(warnings)
     }
 
+    pub(crate) fn cell(&self, state: u32) -> LightCell {
+        self.states[state as usize].light
+    }
+
     /// Light around the cells a chunk draws. `columns` holds every decoded
-    /// source column within [`REACH`] of them; one left out counts as air.
+    /// source column within [`light::REACH`] of them; one left out counts as air.
     /// Nothing else decides the result, so neighbouring chunks agree at their
     /// border whichever is meshed first.
     pub(crate) fn light<'c>(
         &self,
-        columns: impl Iterator<Item = ((i32, i32), &'c DecodedChunk)> + Clone,
+        columns: impl Iterator<Item = ((i32, i32), &'c DecodedChunk)>,
+        sky: &impl Sky,
         blocks: &[(BlockPosition, u32)],
         entities: &[EntityInstance],
     ) -> Light<'static> {
-        let mut min = [i32::MAX; 3];
-        let mut max = [i32::MIN; 3];
-        let drawn = blocks.iter().map(|(position, _)| *position);
-        for cell in drawn.chain(entities.iter().map(|entity| entity.cell)) {
-            for (axis, value) in [cell.x, cell.y, cell.z].into_iter().enumerate() {
-                min[axis] = min[axis].min(value);
-                max[axis] = max[axis].max(value);
-            }
-        }
-        let min = min.map(|value| value.saturating_sub(REACH));
-        let max = max.map(|value| value.saturating_add(REACH + 1));
-        let states = &self.states;
-        let cells_below = |top: i32| {
-            let min = min.map(i64::from);
-            let max = [max[0], top, max[2]].map(i64::from);
-            columns
-                .clone()
-                .flat_map(move |(chunk, decoded)| decoded.cells_in(chunk, min, max))
-                .map(move |(position, state)| (position, states[state as usize].light))
-        };
-        // Blocks above the grid still keep the sky out of it.
-        let sky = SkyTops::collect(cells_below(i32::MAX));
-        Light::Grid(LightGrid::flood(min, max, cells_below(max[1]), &sky))
+        let (min, max) = light::volume(blocks, entities);
+        let (low, high) = (min.map(i64::from), max.map(i64::from));
+        let cells = columns
+            .flat_map(|(chunk, decoded)| decoded.cells_in(chunk, low, high))
+            .map(|(position, state)| (position, self.cell(state)));
+        Light::Grid(LightGrid::flood(min, max, cells, sky))
     }
 
     pub(crate) fn with_light<'a>(&'a self, light: &'a Light<'a>) -> Shading<'a> {

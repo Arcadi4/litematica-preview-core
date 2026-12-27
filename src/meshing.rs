@@ -1008,17 +1008,7 @@ impl SourceShading {
         blocks: &[(BlockPosition, u32)],
         entities: &[EntityInstance],
     ) -> light::Light<'_> {
-        let mut min = [i32::MAX; 3];
-        let mut max = [i32::MIN; 3];
-        let cells = blocks.iter().map(|(position, _)| *position);
-        for cell in cells.chain(entities.iter().map(|entity| entity.cell)) {
-            for (axis, value) in [cell.x, cell.y, cell.z].into_iter().enumerate() {
-                min[axis] = min[axis].min(value);
-                max[axis] = max[axis].max(value);
-            }
-        }
-        let min = min.map(|value| value.saturating_sub(light::REACH));
-        let max = max.map(|value| value.saturating_add(light::REACH + 1));
+        let (min, max) = light::volume(blocks, entities);
         let near = source
             .blocks_in(min.map(i64::from), max.map(i64::from))
             .map(|(position, state)| (position, self.states[state as usize].light));

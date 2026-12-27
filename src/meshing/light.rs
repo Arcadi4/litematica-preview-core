@@ -13,8 +13,30 @@ use schematic_mesher::{BlockPosition, Direction, InputBlock};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+use super::EntityInstance;
+
 /// Margin, in cells, that a lit volume needs around the cells it is read for.
 pub(crate) const REACH: i32 = 15;
+
+/// Half-open light volume for all drawn cells, including entity-only chunks.
+pub(crate) fn volume(
+    blocks: &[(BlockPosition, u32)],
+    entities: &[EntityInstance],
+) -> ([i32; 3], [i32; 3]) {
+    let mut min = [i32::MAX; 3];
+    let mut max = [i32::MIN; 3];
+    let cells = blocks.iter().map(|(position, _)| *position);
+    for cell in cells.chain(entities.iter().map(|entity| entity.cell)) {
+        for (axis, value) in [cell.x, cell.y, cell.z].into_iter().enumerate() {
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    (
+        min.map(|value| value.saturating_sub(REACH)),
+        max.map(|value| value.saturating_add(REACH + 1)),
+    )
+}
 
 const FULL: u8 = 15;
 
@@ -42,6 +64,20 @@ pub(crate) struct LightCell {
     pub faces: u8,
     /// Whether the game draws no face against it, whatever its textures are.
     pub occludes: bool,
+}
+
+impl LightCell {
+    /// Highest cell denied full sky by this block. A bottom face leaves the
+    /// block's own cell in the sky but stops light falling through it.
+    pub(crate) fn sky_top(self, y: i32) -> Option<i32> {
+        if self.opacity > 0 || self.faces & face(Direction::Up) != 0 {
+            Some(y)
+        } else if self.faces & face(Direction::Down) != 0 {
+            Some(y.saturating_sub(1))
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn light_cell(block: &InputBlock) -> LightCell {
@@ -222,26 +258,35 @@ const TILE_BITS: u32 = 4;
 const TILE_MASK: i32 = (1 << TILE_BITS) - 1;
 const TILE_COLUMNS: usize = 1 << (2 * TILE_BITS);
 
+/// Heights in Anvil layer order (z, then x). `None` means unobstructed sky.
+pub(crate) type SkyTile = [Option<i32>; TILE_COLUMNS];
+
+/// Borrow the heights of a 16×16 tile, or leave the whole tile open to sky.
+pub(crate) trait Sky {
+    fn heights(&self, tile: (i32, i32)) -> Option<&SkyTile>;
+}
+
 /// Per column, the height above which every cell has sky light 15. Collect it
 /// from the whole build, not from one lit volume.
 pub(crate) struct SkyTops {
     tiles: FxHashMap<(i32, i32), usize>,
-    tops: Vec<[Option<i32>; TILE_COLUMNS]>,
+    tops: Vec<SkyTile>,
+}
+
+impl Sky for SkyTops {
+    fn heights(&self, tile: (i32, i32)) -> Option<&SkyTile> {
+        self.tiles.get(&tile).map(|&index| &self.tops[index])
+    }
 }
 
 impl SkyTops {
     pub(crate) fn collect(blocks: impl Iterator<Item = (BlockPosition, LightCell)>) -> Self {
         let mut tiles = FxHashMap::default();
-        let mut tops: Vec<[Option<i32>; TILE_COLUMNS]> = Vec::new();
+        let mut tops = Vec::new();
         // Blocks arrive in runs along x, so most share the previous tile.
         let mut last = None;
         for (cell, light) in blocks {
-            let y = if light.opacity > 0 || light.faces & face(Direction::Up) != 0 {
-                cell.y
-            } else if light.faces & face(Direction::Down) != 0 {
-                // The sky still reaches into this cell, but not through it.
-                cell.y.saturating_sub(1)
-            } else {
+            let Some(y) = light.sky_top(cell.y) else {
                 continue;
             };
             let key = Self::tile(cell.x, cell.z);
@@ -259,18 +304,12 @@ impl SkyTops {
         Self { tiles, tops }
     }
 
-    /// `None` when nothing in the column obstructs the sky.
-    pub(crate) fn top(&self, x: i32, z: i32) -> Option<i32> {
-        let tile = *self.tiles.get(&Self::tile(x, z))?;
-        self.tops[tile][Self::column(x, z)]
-    }
-
     fn tile(x: i32, z: i32) -> (i32, i32) {
         (x >> TILE_BITS, z >> TILE_BITS)
     }
 
     fn column(x: i32, z: i32) -> usize {
-        (((x & TILE_MASK) << TILE_BITS) | (z & TILE_MASK)) as usize
+        (((z & TILE_MASK) << TILE_BITS) | (x & TILE_MASK)) as usize
     }
 }
 
@@ -343,7 +382,7 @@ impl LightGrid {
         min: [i32; 3],
         max: [i32; 3],
         blocks: impl Iterator<Item = (BlockPosition, LightCell)>,
-        sky: &SkyTops,
+        sky: &impl Sky,
     ) -> Self {
         let Some((size, cells)) = grid_size(min, max) else {
             return Self {
@@ -390,13 +429,19 @@ impl LightGrid {
 
     /// Fill the open part of every column, then light the darker cells beside
     /// and below it. Lit cells never enter the queue themselves.
-    fn seed_sky(&mut self, sky: &SkyTops, queue: &mut VecDeque<u32>) {
+    fn seed_sky(&mut self, sky: &impl Sky, queue: &mut VecDeque<u32>) {
         let [width, height, depth] = self.size;
         // The lowest open cell of each column, `height` when there is none.
         let mut floors = Vec::with_capacity(width * depth);
         for x in 0..width {
+            let world_x = self.min[0] + x as i32;
+            let mut tile = None;
             for z in 0..depth {
-                let top = sky.top(self.min[0] + x as i32, self.min[2] + z as i32);
+                let world_z = self.min[2] + z as i32;
+                if z == 0 || world_z & TILE_MASK == 0 {
+                    tile = sky.heights(SkyTops::tile(world_x, world_z));
+                }
+                let top = tile.and_then(|heights| heights[SkyTops::column(world_x, world_z)]);
                 let floor = top.map_or(0, |top| {
                     let above = i64::from(top) + 1 - i64::from(self.min[1]);
                     above.clamp(0, height as i64) as usize
@@ -784,6 +829,21 @@ mod tests {
                 "{actual} is not {level} / 15"
             );
         }
+    }
+
+    #[test]
+    fn light_volume_includes_entities_and_saturates_at_coordinate_limits() {
+        let entity = EntityInstance {
+            cell: at(i32::MIN, 0, 50),
+            offset: [0.0; 3],
+            index: 0,
+        };
+        let (min, max) = volume(&[], &[entity]);
+        assert_eq!(min, [i32::MIN, -15, 35]);
+        assert_eq!(max, [i32::MIN + 16, 16, 66]);
+        let (min, max) = volume(&[(at(1, i32::MAX, 0), 0)], &[entity]);
+        assert_eq!(min, [i32::MIN, -15, -15]);
+        assert_eq!(max, [17, i32::MAX, 66]);
     }
 
     #[test]

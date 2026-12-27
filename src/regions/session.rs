@@ -281,8 +281,14 @@ impl<'a> RegionSession<'a> {
             self.ensure_palette_vectors()?;
             // Trimming may drop the columns this reads.
             self.shading.as_ref().map(|shading| {
+                for source in &required {
+                    if let Some(Some(decoded)) = self.loaded.get_mut(source) {
+                        let added = decoded.cache_sky(|state| shading.cell(state));
+                        self.column_bytes = self.column_bytes.saturating_add(added);
+                    }
+                }
                 let columns = decoded_columns(&self.loaded, &required);
-                shading.light(columns, &blocks, &entities)
+                shading.light(columns, &self.loaded, &blocks, &entities)
             })
         } else {
             None
@@ -564,9 +570,11 @@ impl<'a> RegionSession<'a> {
                     None
                 }
             };
-            let bytes = entry.as_ref().map_or(0, |decoded| decoded.bytes);
+            let bytes = entry.as_ref().map_or(0, DecodedChunk::bytes);
+            if let Some(Some(old)) = self.loaded.insert(chunk, entry) {
+                self.column_bytes = self.column_bytes.saturating_sub(old.bytes());
+            }
             self.column_bytes = self.column_bytes.saturating_add(bytes);
-            self.loaded.insert(chunk, entry);
             self.touch_column(chunk);
         }
         Ok(())
@@ -625,7 +633,7 @@ impl<'a> RegionSession<'a> {
                 break;
             };
             if let Some(Some(decoded)) = self.loaded.remove(&oldest) {
-                self.column_bytes = self.column_bytes.saturating_sub(decoded.bytes);
+                self.column_bytes = self.column_bytes.saturating_sub(decoded.bytes());
             }
         }
     }
@@ -688,11 +696,17 @@ struct Gathered {
     block_entities: i64,
 }
 
+impl light::Sky for HashMap<SourceChunk, Option<DecodedChunk>> {
+    fn heights(&self, tile: SourceChunk) -> Option<&light::SkyTile> {
+        self.get(&tile)?.as_ref()?.sky.as_deref()
+    }
+}
+
 /// The columns of `wanted` that hold any data.
 fn decoded_columns<'a>(
     loaded: &'a HashMap<SourceChunk, Option<DecodedChunk>>,
     wanted: &'a [SourceChunk],
-) -> impl Iterator<Item = (SourceChunk, &'a DecodedChunk)> + Clone {
+) -> impl Iterator<Item = (SourceChunk, &'a DecodedChunk)> {
     wanted
         .iter()
         .filter_map(move |source| Some((*source, loaded.get(source)?.as_ref()?)))
@@ -1921,7 +1935,7 @@ mod tests {
             sections,
             entities: Vec::new(),
             block_entities: Vec::new(),
-            bytes: 0,
+            sky: None,
         };
 
         let gathered =
@@ -2281,6 +2295,45 @@ mod tests {
             assert_eq!(sky(32), BTreeSet::from([0]), "floor");
             assert_eq!(sky(5 * 64 + 32), BTreeSet::from([255]), "roof");
         }
+    }
+
+    #[test]
+    fn a_high_roof_shades_lower_requests_until_the_column_is_replaced() {
+        let pack = crate::meshing::tests::test_pack();
+        let mut session = shader_session(&pack, false, &[([3, 0, 10], "minecraft:stone")]);
+        let idle = session.resident_bytes();
+        let source = (0, 0);
+        session.load_columns(&[source], &|| Ok(())).unwrap();
+        let base = session.column_bytes;
+        let decoded = session.loaded.get_mut(&source).unwrap().as_mut().unwrap();
+        let stone = decoded.sections[&0][10 * 16 + 3];
+        let mut roof = Box::new([chunk::AIR_INDEX; SECTION_CELLS]);
+        for z in 9..=11 {
+            roof[z * 16 + 2..z * 16 + 5].fill(stone);
+        }
+        decoded.sections.insert(8, roof);
+        session.column_bytes = decoded.bytes();
+        let cached = idle + session.column_bytes + std::mem::size_of::<light::SkyTile>();
+        let sky = |batch: &MeshBatch| {
+            shader_vertices(batch)
+                .into_iter()
+                .filter(|v| v.normal == UP)
+                .map(|v| v.sky_light)
+                .collect::<BTreeSet<_>>()
+        };
+        let floor = (0, 0, 0);
+        let upper = (0, 8, 0);
+        let [below, above] = request(&mut session, [floor, upper]);
+        assert!(sky(&below).last().is_some_and(|&level| level < 255));
+        assert_eq!(sky(&above), BTreeSet::from([255]));
+        session.release(&[floor, upper]);
+        assert_eq!(session.resident_bytes(), cached);
+
+        // Refresh from the original one-section record without the roof.
+        session.load_columns(&[source], &|| Ok(())).unwrap();
+        assert_eq!(session.resident_bytes(), idle + base);
+        let [open] = request(&mut session, [floor]);
+        assert_eq!(sky(&open), BTreeSet::from([255]));
     }
 
     #[test]
