@@ -31,7 +31,7 @@ regex = "1"
 serde_json = "1"
 rustc-hash = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
-lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
+lz4_flex = { version = "1", default-features = false, features = ["std"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [[test]]
