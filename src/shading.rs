@@ -592,6 +592,51 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn transferred_caps_expose_the_same_faces_on_both_sides_of_a_cut() {
+        use bincode::{DefaultOptions, Options};
+
+        let mut blocks = Vec::new();
+        for y in -5..=-2 {
+            for z in -8..=-6 {
+                for x in -4..=-2 {
+                    let name = if (x, y, z) == (-3, -3, -7) {
+                        "minecraft:water"
+                    } else {
+                        "minecraft:stone"
+                    };
+                    blocks.push((x, y, z, BlockState::new(name)));
+                }
+            }
+        }
+        let batch = batch(build(&blocks), Some(&Rules(None)));
+        let caps = batch.shaded_caps.as_deref().unwrap();
+        let wire = DefaultOptions::new().serialize(caps).unwrap();
+        let received: crate::ShadedCaps = DefaultOptions::new().deserialize(&wire).unwrap();
+        assert_eq!(received.largest_cut(), caps.largest_cut());
+
+        let draw = |part: &MeshPart| {
+            (
+                (part.vertex_offset, part.vertex_count),
+                (part.index_offset, part.index_count, part.index_size),
+                (part.alpha_mode, part.texture_index, part.liquid),
+                (part.cut_side, part.cut_group, part.cap, part.class),
+                (part.min, part.max),
+            )
+        };
+        for (low, high) in [(-4, -3), (-3, -2)] {
+            let expected = caps.expose(low, high);
+            let actual = received.expose(low, high);
+            assert!(actual.parts.iter().any(|p| p.liquid == Some(Liquid::Water)));
+            assert_eq!(actual.geometry, expected.geometry);
+            assert_eq!(actual.parts.len(), expected.parts.len());
+            for (actual, expected) in actual.parts.iter().zip(&expected.parts) {
+                assert_eq!(draw(actual), draw(expected));
+            }
+        }
+    }
+
     #[test]
     fn solid_blocks_hide_faces_whatever_their_textures_are() {
         let batch = batch(
