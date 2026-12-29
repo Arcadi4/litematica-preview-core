@@ -938,16 +938,67 @@ fn preview_adaptation_rejects_other_source_grids() {
     }
 }
 
-fn decoded_pair() -> litematica_preview_core::DecodedSchematic {
-    let model = fixtures::schematic(&[(0, 0, 0, "minecraft:stone"), (64, 0, 0, "minecraft:stone")]);
-    let bytes = nucleation::formats::litematic::to_litematic(&model).unwrap();
+fn decoded(bytes: &[u8]) -> litematica_preview_core::DecodedSchematic {
     litematica_preview_core::decode_with_options(
-        &bytes,
+        bytes,
         &nucleation::formats::limits::DecodeLimits::default(),
         PreviewOptions::default(),
         || Ok(()),
     )
     .unwrap()
+}
+
+#[test]
+fn block_counts_merge_states_by_full_id_and_exclude_only_vanilla_air() {
+    let source = decoded(
+        br#"{
+            DataVersion: 3700, size: [7, 1, 1], entities: [],
+            palette: ["minecraft:oak_log[axis=x]", "oak_log[axis=y]", "mod:oak_log",
+                      "minecraft:air", "minecraft:cave_air", "minecraft:void_air",
+                      "mod:air", "minecraft:stone"],
+            data: [
+                {pos: [0, 0, 0], state: "minecraft:oak_log[axis=x]"},
+                {pos: [1, 0, 0], state: "oak_log[axis=y]"},
+                {pos: [2, 0, 0], state: "mod:oak_log"},
+                {pos: [3, 0, 0], state: "minecraft:air"},
+                {pos: [4, 0, 0], state: "minecraft:cave_air"},
+                {pos: [5, 0, 0], state: "minecraft:void_air"},
+                {pos: [6, 0, 0], state: "mod:air"}
+            ]
+        }"#,
+    );
+    let mut counts = source.block_counts();
+    counts.sort_unstable();
+    assert_eq!(
+        counts,
+        [
+            ("minecraft:oak_log".into(), 2),
+            ("mod:air".into(), 1),
+            ("mod:oak_log".into(), 1),
+        ]
+    );
+}
+
+#[test]
+fn block_counts_include_overlapping_litematic_regions_but_not_entities() {
+    let source = decoded(&encoded(&overlap_root(&["default", "A", "M", "Z"])));
+    let mut counts = source.block_counts();
+    counts.sort_unstable();
+    assert_eq!(
+        counts,
+        [
+            ("minecraft:glass".into(), 2),
+            ("minecraft:stone".into(), 4),
+            ("minecraft:torch".into(), 2),
+        ]
+    );
+    let total: u64 = counts.iter().map(|(_, count)| count).sum();
+    assert_eq!(total, source.block_count() as u64);
+}
+
+fn decoded_pair() -> litematica_preview_core::DecodedSchematic {
+    let model = fixtures::schematic(&[(0, 0, 0, "minecraft:stone"), (64, 0, 0, "minecraft:stone")]);
+    decoded(&nucleation::formats::litematic::to_litematic(&model).unwrap())
 }
 
 #[test]
