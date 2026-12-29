@@ -1184,10 +1184,13 @@ impl<'a> ChunkMeshes<'a> {
         std::mem::take(&mut self.atlas.pixels)
     }
 
-    /// Only short classic jobs can run without the coordinator polling in
+    /// On threaded hosts only short classic jobs can run without the coordinator polling in
     /// parallel. Even a few blocks can span a large greedy or culler grid,
     /// require a large atlas copy, or draw on a dense neighbouring chunk.
     pub(super) fn can_mesh_inline(&self, index: usize) -> bool {
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return true;
+        }
         let (_, blocks, entities) = &self.source.chunks[index];
         if blocks.len() > 8
             || !entities.is_empty()
