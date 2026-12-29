@@ -4,7 +4,8 @@ use std::io::Write;
 
 use flate2::{Compression, write::GzEncoder};
 use litematica_preview_core::{
-    MeshBatch, PreviewInfo, PreviewOptions, VERTEX_STRIDE, decode, load_chunks, mesh_config,
+    MeshBatch, PreviewInfo, PreviewOptions, VERTEX_STRIDE, decode, load_chunks,
+    load_decoded_chunks, mesh_config,
 };
 use nucleation::meshing::{MeshOutput, ResourcePackSource};
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
@@ -935,6 +936,109 @@ fn preview_adaptation_rejects_other_source_grids() {
         assert!(source.adapt_for_preview(|| Ok(())).is_err());
         assert_eq!(source.block_count(), 1);
     }
+}
+
+fn decoded_pair() -> litematica_preview_core::DecodedSchematic {
+    let model = fixtures::schematic(&[(0, 0, 0, "minecraft:stone"), (64, 0, 0, "minecraft:stone")]);
+    let bytes = nucleation::formats::litematic::to_litematic(&model).unwrap();
+    litematica_preview_core::decode_with_options(
+        &bytes,
+        &nucleation::formats::limits::DecodeLimits::default(),
+        PreviewOptions::default(),
+        || Ok(()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn remeshing_a_decoded_source_publishes_fresh_textures_and_complete_geometry() {
+    use schematic_mesher::resource_pack::TextureData;
+
+    let source = decoded_pair();
+    let mut pack = fixtures::test_pack();
+    for color in [[10, 20, 30, 255], [40, 50, 60, 255]] {
+        pack.pack_mut().add_texture(
+            "minecraft",
+            "block/stone",
+            TextureData::new(16, 16, color.repeat(16 * 16)),
+        );
+        let mut found = false;
+        let mut progress = Vec::new();
+        let info = load_decoded_chunks(
+            &source,
+            &pack,
+            PreviewOptions::default(),
+            |batch| {
+                support::assert_upload_ready(&batch);
+                found |= batch
+                    .textures
+                    .iter()
+                    .any(|texture| texture.pixels.as_chunks::<4>().0.contains(&color));
+                Ok(())
+            },
+            |done, total| {
+                progress.push((done, total));
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(info.triangle_count, 24);
+        assert_eq!(progress, [(0, 2), (1, 2), (2, 2)]);
+    }
+}
+
+#[test]
+fn decoded_delivery_rejects_invalid_options_and_stops_on_failure_or_cancellation() {
+    let source = decoded_pair();
+    let pack = fixtures::test_pack();
+    let options = PreviewOptions::default();
+    assert!(
+        load_decoded_chunks(
+            &source,
+            &pack,
+            PreviewOptions {
+                speed_first: true,
+                ..options
+            },
+            |_| panic!("invalid options delivered geometry"),
+            |_, _| panic!("invalid options started meshing"),
+            || Ok(()),
+        )
+        .is_err()
+    );
+
+    let failed = load_decoded_chunks(
+        &source,
+        &pack,
+        options,
+        |_| Err("upload failed".into()),
+        |_, _| Ok(()),
+        || Ok(()),
+    );
+    assert_eq!(failed.err().as_deref(), Some("upload failed"));
+
+    let delivered = Cell::new(0);
+    let cancelled = load_decoded_chunks(
+        &source,
+        &pack,
+        options,
+        |_| {
+            delivered.set(delivered.get() + 1);
+            Ok(())
+        },
+        |_, _| Ok(()),
+        || {
+            if delivered.get() > 0 {
+                Err("cancelled".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(cancelled.err().as_deref(), Some("cancelled"));
+    assert_eq!(delivered.get(), 1);
 }
 
 #[test]
