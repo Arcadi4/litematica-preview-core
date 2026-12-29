@@ -48,6 +48,14 @@ impl DecodedSchematic {
     pub fn block_count(&self) -> i64 {
         self.source.block_count()
     }
+
+    /// Count occupied blocks by namespaced ID, ignoring state properties.
+    /// Bare names use `minecraft`. Overlapping regions contribute separately.
+    /// Excludes entities and vanilla air, cave air and void air. Order is unspecified.
+    pub fn block_counts(&self) -> Vec<(String, u64)> {
+        self.source.block_counts()
+    }
+
     pub fn block_entity_count(&self) -> i64 {
         self.source.block_entity_count()
     }

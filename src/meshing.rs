@@ -808,6 +808,45 @@ impl CompactBlocks {
         self.block_count
     }
 
+    pub(crate) fn block_counts(&self) -> Vec<(String, u64)> {
+        if !self.has_blocks {
+            return Vec::new();
+        }
+        // Count resolved indices without unpacking positions or visiting entities.
+        let mut counts = vec![0u64; self.palette.len()];
+        for (_, blocks, _) in &self.chunks {
+            match blocks {
+                ChunkBlocks::Packed(blocks) => {
+                    for &block in blocks {
+                        counts[block_index(block) as usize] += 1;
+                    }
+                }
+                ChunkBlocks::Absolute(blocks) => {
+                    for &(_, index) in blocks {
+                        counts[index as usize] += 1;
+                    }
+                }
+            }
+        }
+
+        // Borrow name components so only the final, distinct IDs need strings.
+        let mut totals = HashMap::new();
+        for (state, count) in self.palette.iter().zip(counts) {
+            if count == 0 {
+                continue;
+            }
+            let name = state.name.as_str();
+            let id = name.split_once(':').unwrap_or(("minecraft", name));
+            if !matches!(id, ("minecraft", "air" | "cave_air" | "void_air")) {
+                *totals.entry(id).or_insert(0) += count;
+            }
+        }
+        totals
+            .into_iter()
+            .map(|((namespace, path), count)| (format!("{namespace}:{path}"), count))
+            .collect()
+    }
+
     pub(crate) fn block_entity_count(&self) -> i64 {
         self.block_entity_count
     }
