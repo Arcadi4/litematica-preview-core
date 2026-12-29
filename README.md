@@ -48,6 +48,15 @@ worker window. Call `take_atlas` to upload the atlas before meshing, or let the
 first nonempty batch deliver it. `decode` remains available for callers that
 need a dense schematic. Content decoding uses bounded readers.
 
+`DecodedSchematic::metadata()` returns the detected format, saved descriptive
+fields and versions, Unix millisecond timestamps, and region and entity counts.
+Its `dimensions` include empty margins and gaps between regions. Use
+`content_dimensions()` for just the occupied blocks.
+
+For a file list, `read_litematic_metadata(reader)` reads up to 256 KiB each of
+compressed and expanded data. It returns the file's declared values, which can
+differ from decoded values, or `None` if the header is unavailable.
+
 Count successful `MeshStream::next` batches from zero, including empty ones.
 If a call fails or is cancelled, the next call retries the same index. Textures
 still reach the caller on their first successful use. Keep those textures if

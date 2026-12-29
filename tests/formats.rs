@@ -11,6 +11,16 @@ fn fixture(name: &str) -> Vec<u8> {
     fs::read(root().join("Fixtures/Formats").join(name)).unwrap()
 }
 
+fn preview(bytes: &[u8]) -> DecodedSchematic {
+    decode_with_options(
+        bytes,
+        &Default::default(),
+        PreviewOptions::default(),
+        || Ok(()),
+    )
+    .unwrap()
+}
+
 fn seven_blocks() -> UniversalSchematic {
     let mut schematic = UniversalSchematic::new("seven".into());
     schematic.default_region =
@@ -66,6 +76,31 @@ fn seven_formats_preserve_known_blocks_and_structure_entities() {
         schematic.get_block(0, 1, 1).unwrap().name,
         "minecraft:stone"
     );
+}
+
+#[test]
+fn preview_metadata_identifies_dense_formats_without_importer_names() {
+    for (name, format) in [
+        ("Classic.schematic", "Classic Schematic"),
+        ("Sponge.schem", "Sponge"),
+        ("Bedrock.mcstructure", "Bedrock Structure"),
+        ("Snapshot.nusn", "Nucleation Snapshot"),
+        ("Structure.nbt", "Java Structure (NBT)"),
+        ("Structure.snbt", "Java Structure (SNBT)"),
+    ] {
+        let source = preview(&fixture(name));
+        let metadata = source.metadata();
+        assert_eq!(metadata.format, format, "{name}");
+        assert_eq!(metadata.region_count, Some(1), "{name}");
+        if name.starts_with("Structure.") || name == "Bedrock.mcstructure" {
+            assert_eq!(metadata.name, None, "{name}");
+        }
+        if name == "Structure.snbt" {
+            assert_eq!(metadata.data_version, Some(3953));
+            assert_eq!(metadata.dimensions, Some([4, 2, 2]));
+            assert_eq!(source.content_dimensions(), (3, 1, 1));
+        }
+    }
 }
 
 fn gzip_nbt(root: &NbtCompound) -> Vec<u8> {
@@ -133,6 +168,124 @@ fn pack(values: &[usize], bits: usize) -> Vec<i64> {
         }
     }
     packed.into_iter().map(|value| value as i64).collect()
+}
+
+#[test]
+fn preview_metadata_keeps_snapshot_regions_and_saved_properties() {
+    let mut schematic = seven_blocks();
+    schematic.metadata.author = Some("Alex".into());
+    schematic.metadata.description = Some("Two regions".into());
+    schematic.metadata.created = Some(1_700_000_000_000);
+    schematic.metadata.mc_version = Some(3700);
+    schematic.add_region(Region::new("margin".into(), (6, -2, 0), (2, 1, 1)));
+    let bytes = nucleation::formats::snapshot::to_snapshot(&schematic).unwrap();
+    let source = preview(&bytes);
+    let metadata = source.metadata();
+    assert_eq!(metadata.name.as_deref(), Some("seven"));
+    assert_eq!(metadata.author.as_deref(), Some("Alex"));
+    assert_eq!(metadata.description.as_deref(), Some("Two regions"));
+    assert_eq!(metadata.created_ms, Some(1_700_000_000_000));
+    assert_eq!(metadata.data_version, Some(3700));
+    assert_eq!(metadata.region_count, Some(2));
+    assert_eq!(metadata.dimensions, Some([8, 4, 2]));
+    assert_eq!(source.content_dimensions(), (2, 2, 2));
+}
+
+#[test]
+fn hover_reads_only_the_header_and_accepts_both_block_count_encodings() {
+    for blocks in [NbtTag::Int(42), NbtTag::Long(42)] {
+        let mut root = NbtCompound::new();
+        root.insert("Version", 6);
+        root.insert("MinecraftDataVersion", 3955);
+        let mut metadata = NbtCompound::new();
+        metadata.insert("Name", "Observatory");
+        metadata.insert("Author", "Ari");
+        metadata.insert("RegionCount", 2);
+        metadata.insert("TotalBlocks", blocks);
+        metadata.insert("EnclosingSize", triple((12, 3, 5)));
+        root.insert("Metadata", metadata);
+        // A large non-region payload comes after the header. No valid block
+        // data or complete root is needed to display the file list.
+        root.insert("Regions", NbtTag::ByteArray(vec![0; 300_000]));
+        let bytes = gzip_nbt(&root);
+        let header = read_litematic_metadata(bytes.as_slice()).unwrap();
+        assert_eq!(header.name.as_deref(), Some("Observatory"));
+        assert_eq!(header.author.as_deref(), Some("Ari"));
+        assert_eq!(header.data_version, Some(3955));
+        assert_eq!(header.blocks, Some(42));
+        assert_eq!(header.region_count, Some(2));
+        assert_eq!(header.dimensions, Some([12, 3, 5]));
+    }
+}
+
+#[test]
+fn hover_skips_small_regions_but_stops_at_the_expanded_prefix_limit() {
+    let mut regions = NbtCompound::new();
+    let mut metadata = NbtCompound::new();
+    metadata.insert("Name", "Late header");
+    let mut root = NbtCompound::new();
+    root.insert("Regions", regions.clone());
+    root.insert("Metadata", metadata);
+    let bytes = gzip_nbt(&root);
+    let header = read_litematic_metadata(bytes.as_slice()).unwrap();
+    assert_eq!(header.name.as_deref(), Some("Late header"));
+    assert_eq!(header.blocks, None);
+    regions.insert("padding", NbtTag::ByteArray(vec![0; 256 * 1024]));
+    root.insert("Regions", regions);
+    let bytes = gzip_nbt(&root);
+    assert!(read_litematic_metadata(bytes.as_slice()).is_none());
+}
+
+#[test]
+fn hover_bounds_compressed_input_even_when_members_expand_to_nothing() {
+    let member = flate2::GzBuilder::new()
+        .comment(vec![b'x'; 16 * 1024])
+        .write(Vec::new(), flate2::Compression::fast())
+        .finish()
+        .unwrap();
+    let mut bytes = member.repeat(17);
+    bytes.extend(gzip_nbt(&litematic(Vec::new())));
+    let mut reader = std::io::Cursor::new(bytes);
+    assert!(read_litematic_metadata(&mut reader).is_none());
+    assert!(reader.position() <= 256 * 1024);
+}
+
+#[test]
+fn preview_metadata_includes_empty_margins_and_negative_regions_not_declared_totals() {
+    let palette = ["minecraft:air".into(), "minecraft:stone".into()];
+    let mut occupied = region((5, 1, 1), &palette, &pack(&[0, 0, 1, 0, 0], 2));
+    occupied.insert("Position", triple((10, 3, 7)));
+    let mut empty = region((-4, -2, -3), &palette, &[0]);
+    empty.insert("Position", triple((-4, 2, 6)));
+    let mut root = litematic(vec![("build", occupied), ("margin", empty)]);
+    let mut metadata = NbtCompound::new();
+    metadata.insert("RegionCount", 99);
+    metadata.insert("EnclosingSize", triple((1, 1, 1)));
+    root.insert("Metadata", metadata);
+
+    let source = preview(&gzip_nbt(&root));
+    assert_eq!(source.content_origin(), (12, 3, 7));
+    assert_eq!(source.content_dimensions(), (1, 1, 1));
+    // Inclusive bounds are (-7, 1, 4) to (14, 3, 7), including the air gap.
+    assert_eq!(source.metadata().dimensions, Some([22, 3, 4]));
+    assert_eq!(source.metadata().region_count, Some(2));
+    assert_eq!(source.metadata().name, None);
+    assert_eq!(source.metadata().data_version, None);
+    assert_eq!(source.metadata().created_ms, None);
+}
+
+#[test]
+fn preview_metadata_omits_unrepresentable_spans_without_losing_the_build() {
+    let mut empty = region((1, 1, 1), &["minecraft:air".into()], &[0]);
+    empty.insert("Position", triple((i32::MIN, 0, 0)));
+    let stone = region((1, 1, 1), &["minecraft:stone".into()], &[0]);
+    let source = preview(&gzip_nbt(&litematic(vec![
+        ("empty", empty),
+        ("stone", stone),
+    ])));
+    assert_eq!(source.metadata().dimensions, None);
+    assert_eq!(source.metadata().region_count, Some(2));
+    assert_eq!(source.block_count(), 1);
 }
 
 #[test]
@@ -260,6 +413,26 @@ fn litematic_negative_extents_preserve_entity_origin_and_block_entity_min_corner
     test.insert("Spec", "{\"fixture\":true}");
     root.insert("NucleationTest", test);
     let bytes = gzip_nbt(&root);
+    let source = preview(&bytes);
+    let details = source.metadata();
+    assert_eq!(details.format, "Litematica");
+    assert_eq!(details.name.as_deref(), Some("negative extents"));
+    assert_eq!(details.author.as_deref(), Some("fixture"));
+    assert_eq!(
+        details.description.as_deref(),
+        Some("entity coordinate regression")
+    );
+    assert_eq!(
+        (details.created_ms, details.modified_ms),
+        (Some(123), Some(456))
+    );
+    assert_eq!(
+        (details.format_version, details.data_version),
+        (Some(6), Some(3955))
+    );
+    assert_eq!(details.dimensions, Some([3, 2, 2]));
+    assert_eq!(details.entity_count, 1);
+    assert_eq!(source.block_entity_count(), 1);
     let schematic = decode(&bytes).unwrap();
     let original =
         nucleation::formats::litematic::from_litematic_bounded(&bytes, &Default::default())
@@ -359,6 +532,10 @@ fn java_structure_fallback_preserves_raw_and_gzip_and_rejects_unaddressable_size
         quartz_nbt::io::Flavor::GzCompressed,
     )
     .unwrap();
+    root.insert("author", "builder");
+    let source = preview(&gzip_nbt(&root));
+    assert_eq!(source.metadata().author.as_deref(), Some("builder"));
+    assert_eq!(source.metadata().entity_count, 1);
     let mut raw = Vec::new();
     quartz_nbt::io::write_nbt(&mut raw, None, &root, quartz_nbt::io::Flavor::Uncompressed).unwrap();
     for bytes in [raw, bytes] {

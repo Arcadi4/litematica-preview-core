@@ -69,6 +69,7 @@ fn load_structure_nbt(
 
     let mut schematic = UniversalSchematic::new("structure".to_string());
     schematic.metadata.name = Some("structure".to_string());
+    schematic.metadata.author = root.get::<_, &str>("author").ok().map(str::to_owned);
     schematic.metadata.mc_version = data_version;
     schematic.metadata.source_data_version = data_version;
     schematic.default_region = Region::try_new(

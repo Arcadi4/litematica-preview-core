@@ -292,6 +292,7 @@ impl ChunkBlocks {
 }
 
 pub(crate) struct CompactBlocks {
+    pub(crate) metadata: crate::SchematicMetadata,
     chunks: Vec<(ChunkCoord, ChunkBlocks, Vec<EntityInstance>)>,
     palette: Vec<InputBlock>,
     chunk_size: Option<i32>,
@@ -308,6 +309,8 @@ pub(crate) struct PaletteEntry {
 }
 
 pub(crate) struct CompactBlocksBuilder {
+    pub(crate) metadata: crate::SchematicMetadata,
+    saved_bounds: Option<nucleation::BoundingBox>,
     chunks: HashMap<ChunkCoord, ChunkBlocks>,
     entities: HashMap<ChunkCoord, Vec<EntityInstance>>,
     palette: Vec<InputBlock>,
@@ -334,6 +337,8 @@ impl CompactBlocksBuilder {
             return Err("The mesh chunk size exceeds the packed block range.".into());
         }
         Ok(Self {
+            metadata: crate::SchematicMetadata::default(),
+            saved_bounds: None,
             chunks: HashMap::new(),
             entities: HashMap::new(),
             palette: Vec::new(),
@@ -348,6 +353,17 @@ impl CompactBlocksBuilder {
             tight_max: [i32::MIN; 3],
             has_blocks: false,
         })
+    }
+
+    /// Accumulate the saved selection as each region is prepared. Neither
+    /// occupied cells nor entity geometry define its outer edges.
+    pub(crate) fn record_region(&mut self, bounds: nucleation::BoundingBox, entities: usize) {
+        self.saved_bounds = Some(match &self.saved_bounds {
+            Some(previous) => previous.union(&bounds),
+            None => bounds,
+        });
+        *self.metadata.region_count.get_or_insert(0) += 1;
+        self.metadata.entity_count += entities as u64;
     }
 
     pub(crate) fn begin_source(&mut self) -> Result<(), String> {
@@ -596,6 +612,8 @@ impl CompactBlocksBuilder {
 
     pub(crate) fn finish(self) -> CompactBlocks {
         let Self {
+            mut metadata,
+            saved_bounds,
             mut chunks,
             mut entities,
             palette,
@@ -620,7 +638,18 @@ impl CompactBlocksBuilder {
         for (_, blocks, _) in &mut chunks {
             blocks.sort(source_order.as_deref());
         }
+        // Two individually valid regions can be more than i32::MAX apart.
+        metadata.dimensions = saved_bounds.and_then(|bounds| {
+            let (min, max) = (bounds.min, bounds.max);
+            let span = |lo: i32, hi: i32| hi.checked_sub(lo)?.checked_add(1);
+            Some([
+                span(min.0, max.0)?,
+                span(min.1, max.1)?,
+                span(min.2, max.2)?,
+            ])
+        });
         CompactBlocks {
+            metadata,
             chunks,
             palette,
             chunk_size,
@@ -643,14 +672,22 @@ impl CompactBlocks {
     ) -> Result<Self, String> {
         let mut builder = CompactBlocksBuilder::new(chunk_size)?;
         let UniversalSchematic {
+            metadata,
             default_region,
             other_regions,
             ..
         } = schematic;
+        builder.metadata.name = metadata.name;
+        builder.metadata.author = metadata.author;
+        builder.metadata.description = metadata.description;
+        builder.metadata.created_ms = metadata.created.map(|time| time as i64);
+        builder.metadata.modified_ms = metadata.modified.map(|time| time as i64);
+        builder.metadata.data_version = metadata.source_data_version.or(metadata.mc_version);
         let mut regions: Vec<_> = other_regions.into_iter().collect();
         regions.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for region in std::iter::once(default_region).chain(regions.into_iter().map(|(_, r)| r)) {
             current()?;
+            builder.record_region(region.get_bounding_box(), region.entities.len());
             builder.block_count = builder
                 .block_count
                 .checked_add(

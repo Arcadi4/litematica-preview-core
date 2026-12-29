@@ -90,8 +90,8 @@ struct PreparedRegion {
     source: usize,
 }
 
-struct Input<'a, F> {
-    reader: BufReader<MultiGzDecoder<&'a [u8]>>,
+struct Input<'a, F, R = MultiGzDecoder<&'a [u8]>> {
+    reader: BufReader<R>,
     limits: &'a DecodeLimits,
     current: &'a F,
     offset: usize,
@@ -99,10 +99,10 @@ struct Input<'a, F> {
     cancelled: bool,
 }
 
-impl<'a, F: Fn() -> Result<(), String>> Input<'a, F> {
-    fn new(data: &'a [u8], limits: &'a DecodeLimits, current: &'a F) -> Self {
+impl<'a, F: Fn() -> Result<(), String>, R: Read> Input<'a, F, R> {
+    fn new(reader: R, limits: &'a DecodeLimits, current: &'a F) -> Self {
         Self {
-            reader: BufReader::with_capacity(BUFFER_SIZE, MultiGzDecoder::new(data)),
+            reader: BufReader::with_capacity(BUFFER_SIZE, reader),
             limits,
             current,
             offset: 0,
@@ -189,6 +189,8 @@ impl<'a, F: Fn() -> Result<(), String>> Input<'a, F> {
 #[derive(Clone, Copy)]
 enum Keep {
     None,
+    Metadata { header_only: bool },
+    Count,
     Triple,
     State,
     Properties,
@@ -210,6 +212,7 @@ enum Keep {
     SignComponentColor,
     String,
     Int,
+    Long,
     SmallInt,
     Byte,
     Position,
@@ -222,6 +225,13 @@ enum Keep {
 impl Keep {
     fn field(self, name: &str) -> Self {
         match self {
+            Self::Metadata { header_only } => match name {
+                "Name" | "Author" | "Description" => Self::String,
+                "TimeCreated" | "TimeModified" => Self::Long,
+                "EnclosingSize" if header_only => Self::Triple,
+                "RegionCount" | "TotalBlocks" if header_only => Self::Count,
+                _ => Self::None,
+            },
             Self::Triple if matches!(name, "x" | "y" | "z") => Self::Int,
             Self::State => match name {
                 "Name" | "id" => Self::String,
@@ -319,8 +329,9 @@ impl Keep {
     }
 }
 
-struct Scan<'a, F> {
-    input: Input<'a, F>,
+struct Scan<'a, F, R> {
+    input: Input<'a, F, R>,
+    regions: Option<Regions>,
     nodes: usize,
     recognized: bool,
     // Remaining NBT bytes retained for the current block entity's sign boards.
@@ -331,7 +342,19 @@ struct Scan<'a, F> {
     string: Vec<u8>,
 }
 
-impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
+impl<'a, F: Fn() -> Result<(), String>, R: Read> Scan<'a, F, R> {
+    fn new(input: Input<'a, F, R>) -> Self {
+        Self {
+            input,
+            regions: None,
+            nodes: 0,
+            recognized: false,
+            sign_budget: 0,
+            sign_overflow: false,
+            string: Vec::new(),
+        }
+    }
+
     fn node(&mut self, depth: usize) -> Result<(), String> {
         self.nodes = self.nodes.checked_add(1).ok_or("NBT node count overflow")?;
         if depth > self.input.limits.max_nbt_depth || self.nodes > self.input.limits.max_nbt_nodes {
@@ -467,14 +490,16 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             }
             3 => {
                 let value = i32::from_be_bytes(self.input.number()?);
-                Ok(
-                    (matches!(keep, Keep::Int | Keep::SmallInt) || keep.is_sign_number())
-                        .then_some(NbtTag::Int(value)),
-                )
+                Ok((matches!(keep, Keep::Int | Keep::SmallInt | Keep::Count)
+                    || keep.is_sign_number())
+                .then_some(NbtTag::Int(value)))
             }
             4 => {
                 let value = i64::from_be_bytes(self.input.number()?);
-                Ok(keep.is_sign_number().then_some(NbtTag::Long(value)))
+                Ok(
+                    (matches!(keep, Keep::Long | Keep::Count) || keep.is_sign_number())
+                        .then_some(NbtTag::Long(value)),
+                )
             }
             5 => {
                 let value = f32::from_be_bytes(self.input.number()?);
@@ -642,7 +667,8 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
             10 => {
                 let retained = matches!(
                     keep,
-                    Keep::Triple
+                    Keep::Metadata { .. }
+                        | Keep::Triple
                         | Keep::State
                         | Keep::Properties
                         | Keep::Entity
@@ -870,46 +896,97 @@ impl<'a, F: Fn() -> Result<(), String>> Scan<'a, F> {
         Ok(regions)
     }
 
-    fn root(&mut self) -> Result<Option<Regions>, String> {
+    fn root(&mut self, header_only: bool) -> Result<Option<crate::LitematicHeader>, String> {
         if self.input.byte()? != 10 {
             return Err("root NBT is not a compound".into());
         }
         self.string(false)?;
         self.node(0)?;
-        let mut regions = None;
-        let mut metadata = false;
+        let mut metadata = None;
+        let mut header = crate::LitematicHeader {
+            format: "Litematica",
+            ..Default::default()
+        };
         let mut count = 0;
         while let Some((tag, name)) = self.next_field(&mut count)? {
             match name.as_str() {
-                "Regions" => {
+                "Regions" if !header_only => {
                     self.recognized = true;
                     if tag == 10 {
-                        regions = Some(self.regions(1)?);
+                        self.regions = Some(self.regions(1)?);
                     } else {
-                        regions = None;
+                        self.regions = None;
                         self.payload(tag, 1, Keep::None)?;
                     }
                 }
                 "Metadata" => {
-                    metadata = tag == 10;
-                    self.payload(tag, 1, Keep::None)?;
+                    metadata = self.payload(tag, 1, Keep::Metadata { header_only })?;
+                    if header_only {
+                        break;
+                    }
+                }
+                "Version" | "MinecraftDataVersion" => {
+                    let value = match self.payload(tag, 1, Keep::Int)? {
+                        Some(NbtTag::Int(value)) => Some(value),
+                        _ => None,
+                    };
+                    if name == "Version" {
+                        header.format_version = value;
+                    } else {
+                        header.data_version = value;
+                    }
                 }
                 _ => {
                     self.payload(tag, 1, Keep::None)?;
                 }
             }
         }
-        self.input.finish()?;
-        if self.recognized {
-            if !metadata {
-                return Err("missing Litematic Metadata compound".into());
-            }
-            if regions.is_none() {
-                return Err("missing Litematic Regions compound".into());
+        if !header_only {
+            self.input.finish()?;
+            if !self.recognized {
+                return Ok(None);
             }
         }
-        Ok(regions)
+        let Some(NbtTag::Compound(mut metadata)) = metadata else {
+            return Err("missing Litematic Metadata compound".into());
+        };
+        if header_only {
+            let count = |key: &str| match metadata.inner().get(key) {
+                Some(NbtTag::Int(value)) => u64::try_from(*value).ok(),
+                Some(NbtTag::Long(value)) => u64::try_from(*value).ok(),
+                _ => None,
+            };
+            header.blocks = count("TotalBlocks");
+            header.region_count = count("RegionCount");
+            header.dimensions = super::triple(&metadata, "EnclosingSize")
+                .ok()
+                .map(|(x, y, z)| [x, y, z])
+                .filter(|size| size.iter().all(|axis| *axis > 0));
+        }
+        let mut text = |key: &str| match metadata.inner_mut().shift_remove(key) {
+            Some(NbtTag::String(value)) => Some(value),
+            _ => None,
+        };
+        header.name = text("Name");
+        header.author = text("Author");
+        header.description = text("Description");
+        header.created_ms = metadata.get::<_, i64>("TimeCreated").ok();
+        header.modified_ms = metadata.get::<_, i64>("TimeModified").ok();
+        Ok(Some(header))
     }
+}
+
+/// Read a Litematic hover header without decoding blocks or entities. At most
+/// 256 KiB of compressed input and 256 KiB of expanded NBT are read. Returns
+/// `None` on a read error or if `Metadata` does not fit in that prefix.
+/// Stops at the end of `Metadata`; this does not validate the rest of the file.
+pub fn read_litematic_metadata(reader: impl Read) -> Option<crate::LitematicHeader> {
+    const PREFIX: u64 = 256 * 1024;
+    let compressed = BufReader::new(reader.take(PREFIX));
+    let expanded = MultiGzDecoder::new(compressed).take(PREFIX);
+    let limits = DecodeLimits::default();
+    let input = Input::new(expanded, &limits, &|| Ok(()));
+    Scan::new(input).root(true).ok().flatten()
 }
 
 pub(super) fn read(
@@ -927,26 +1004,35 @@ pub(super) fn read(
     if !data.starts_with(&[0x1f, 0x8b]) {
         return Ok(None);
     }
-    let mut scan = Scan {
-        input: Input::new(data, limits, current),
-        nodes: 0,
-        recognized: false,
-        sign_budget: 0,
-        sign_overflow: false,
-        string: Vec::new(),
-    };
-    let regions = match scan.root() {
-        Ok(Some(regions)) => regions,
+    let mut scan = Scan::new(Input::new(MultiGzDecoder::new(data), limits, current));
+    let header = match scan.root(false) {
+        Ok(Some(header)) => header,
         Ok(None) => return Ok(None),
         Err(error) if scan.recognized || scan.input.cancelled => return Err(error),
         Err(_) => return Ok(None),
     };
+    let regions = scan
+        .regions
+        .take()
+        .ok_or("missing Litematic Regions compound")?;
     drop(scan);
     current()?;
     let mut builder = CompactBlocksBuilder::new(chunk_size)?;
+    builder.metadata = crate::SchematicMetadata {
+        format: header.format,
+        name: header.name,
+        author: header.author,
+        description: header.description,
+        created_ms: header.created_ms,
+        modified_ms: header.modified_ms,
+        data_version: header.data_version,
+        format_version: header.format_version,
+        region_count: Some(0),
+        ..Default::default()
+    };
     let mut prepared = prepare(regions, limits, current, &mut builder)?;
     prepared.sort_unstable_by_key(|region| region.packed.offset);
-    let mut input = Input::new(data, limits, current);
+    let mut input = Input::new(MultiGzDecoder::new(data), limits, current);
     for region in prepared {
         current()?;
         input.skip(
@@ -1016,7 +1102,9 @@ fn prepare(
         let volume = limits
             .check_dimensions((width as i64, i64::from(size.1).abs(), length as i64))
             .map_err(|error| error.to_string())?;
-        let min = BoundingBox::try_from_position_and_size(origin, size)?.min;
+        let bounds = BoundingBox::try_from_position_and_size(origin, size)?;
+        let min = bounds.min;
+        builder.record_region(bounds, fields.entities.len());
         total_volume = total_volume
             .checked_add(volume)
             .ok_or("total volume overflow")?;
