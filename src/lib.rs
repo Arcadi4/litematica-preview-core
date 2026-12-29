@@ -20,7 +20,7 @@ mod sign_text;
 mod stream;
 use batch::BatchPacker;
 pub use batch::{CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
-pub use decode::{DecodeFailure, decode, read_litematic_metadata};
+pub use decode::{DecodeFailure, decode, decode_litematic_reader, read_litematic_metadata};
 pub use meshing::atlas::MaterialMaps;
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
 pub use shaded_caps::{CapRow, ExposedCaps, ShadedCaps};

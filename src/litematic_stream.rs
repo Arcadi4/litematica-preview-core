@@ -2,7 +2,7 @@
 //! file order. Neither pass owns the expanded document or a BlockStates array.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 
 use flate2::bufread::MultiGzDecoder;
 use nucleation::block_entity::BlockEntity;
@@ -90,7 +90,7 @@ struct PreparedRegion {
     source: usize,
 }
 
-struct Input<'a, F, R = MultiGzDecoder<&'a [u8]>> {
+struct Input<'a, F, R> {
     reader: BufReader<R>,
     limits: &'a DecodeLimits,
     current: &'a F,
@@ -1004,6 +1004,68 @@ pub(super) fn read(
     if !data.starts_with(&[0x1f, 0x8b]) {
         return Ok(None);
     }
+    let Some((builder, prepared)) = scan(data, limits, chunk_size, current)? else {
+        return Ok(None);
+    };
+    decode_spans(
+        data,
+        limits,
+        builder,
+        prepared,
+        thread_count,
+        speed_first,
+        current,
+    )
+    .map(Some)
+}
+
+pub(in crate::decode) fn read_seekable(
+    mut reader: impl Read + Seek,
+    limits: &DecodeLimits,
+    options: crate::PreviewOptions,
+    current: &impl Fn() -> Result<(), String>,
+) -> Result<Option<CompactBlocks>, String> {
+    let length = reader.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if length > limits.max_input_bytes as u64 {
+        return Err("input byte limit exceeded".into());
+    }
+    reader.rewind().map_err(|e| e.to_string())?;
+    let mut input = BufReader::with_capacity(BUFFER_SIZE, (&mut reader).take(length));
+    let mut magic = [0; 2];
+    if length < 2 {
+        return Ok(None);
+    }
+    input.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if magic != [0x1f, 0x8b] {
+        return Ok(None);
+    }
+    let data = Cursor::new(magic).chain(input);
+    let Some((mut builder, prepared)) =
+        scan(data, limits, options.chunk_size.map(i32::from), current)?
+    else {
+        return Ok(None);
+    };
+    current()?;
+    reader.rewind().map_err(|e| e.to_string())?;
+    builder.retain_rows();
+    decode_spans(
+        BufReader::with_capacity(BUFFER_SIZE, reader.take(length)),
+        limits,
+        builder,
+        prepared,
+        options.thread_count,
+        options.speed_first,
+        current,
+    )
+    .map(Some)
+}
+
+fn scan(
+    data: impl BufRead,
+    limits: &DecodeLimits,
+    chunk_size: Option<i32>,
+    current: &impl Fn() -> Result<(), String>,
+) -> Result<Option<(CompactBlocksBuilder, Vec<PreparedRegion>)>, String> {
     let mut scan = Scan::new(Input::new(MultiGzDecoder::new(data), limits, current));
     let header = match scan.root(false) {
         Ok(Some(header)) => header,
@@ -1032,6 +1094,18 @@ pub(super) fn read(
     };
     let mut prepared = prepare(regions, limits, current, &mut builder)?;
     prepared.sort_unstable_by_key(|region| region.packed.offset);
+    Ok(Some((builder, prepared)))
+}
+
+fn decode_spans(
+    data: impl BufRead,
+    limits: &DecodeLimits,
+    mut builder: CompactBlocksBuilder,
+    prepared: Vec<PreparedRegion>,
+    thread_count: Option<u8>,
+    speed_first: bool,
+    current: &impl Fn() -> Result<(), String>,
+) -> Result<CompactBlocks, String> {
     let mut input = Input::new(MultiGzDecoder::new(data), limits, current);
     for region in prepared {
         current()?;
@@ -1063,7 +1137,7 @@ pub(super) fn read(
     }
     input.finish()?;
     current()?;
-    Ok(Some(builder.finish()))
+    Ok(builder.finish())
 }
 
 fn prepare(
@@ -1191,7 +1265,7 @@ struct Packed<'a> {
 }
 
 enum Block<'a> {
-    Plain(u32),
+    Plain(u32, i32),
     Head(&'a BlockState, &'a PlayerProfile),
     Sign(&'a BlockState, &'a SignText),
 }
@@ -1229,7 +1303,7 @@ impl<'a> Packed<'a> {
     /// comparison, not a job, a decoded vector or a callback per cell.
     fn groups<F: Fn() -> Result<(), String>>(
         &self,
-        input: &mut Input<'_, F>,
+        input: &mut Input<'_, F, impl Read>,
         start: &mut usize,
         mut emit: impl FnMut(usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -1289,7 +1363,10 @@ impl<'a> Packed<'a> {
         let mut word = 0u64;
         let mut remaining = 0u32;
         let count = (region.volume - start).min(GROUP);
-        for index in start..start + count {
+        let mut index = start;
+        while index < start + count {
+            let cell = index;
+            index += 1;
             let value = if remaining >= bits {
                 let value = word;
                 word >>= bits;
@@ -1311,10 +1388,10 @@ impl<'a> Packed<'a> {
                 .palette
                 .get(id)
                 .ok_or("packed block palette index out of range")?;
-            let plane_index = index % region.plane;
+            let plane_index = cell % region.plane;
             let position = BlockPosition::new(
                 region.min.0 + (plane_index % region.width) as i32,
-                region.min.1 + (index / region.plane) as i32,
+                region.min.1 + (cell / region.plane) as i32,
                 region.min.2 + (plane_index / region.width) as i32,
             );
             let block = if !region.heads.is_empty()
@@ -1328,7 +1405,25 @@ impl<'a> Packed<'a> {
             {
                 Block::Sign(state, text)
             } else {
-                Block::Plain(id as u32)
+                // Equal adjacent packed fields share one X span. Boards and
+                // heads can have different block entities at every position.
+                let mut width = 1;
+                if remaining >= bits
+                    && (region.heads.is_empty() || !player_heads::is_player_head(&state.name))
+                    && (region.signs.is_empty() || !sign_text::is_sign(&state.name))
+                {
+                    let different = word ^ ((word << bits) | (id as u64));
+                    let equal = (different.trailing_zeros().min(remaining) / bits) as usize;
+                    let extra = equal
+                        .min(start + count - index)
+                        .min(region.width - plane_index % region.width - 1);
+                    width += extra;
+                    index += extra;
+                    let consumed = extra as u32 * bits;
+                    word >>= consumed;
+                    remaining -= consumed;
+                }
+                Block::Plain(id as u32, width as i32)
             };
             emit(position, block)?;
         }
@@ -1337,15 +1432,15 @@ impl<'a> Packed<'a> {
 
     fn visit<F: Fn() -> Result<(), String>>(
         &self,
-        input: &mut Input<'_, F>,
+        input: &mut Input<'_, F, impl Read>,
         builder: &mut CompactBlocksBuilder,
     ) -> Result<(), String> {
         let mut start = 0;
         while start < self.region.volume {
             self.groups(input, &mut start, |offset, bytes| {
                 self.unpack(offset, bytes, |position, block| match block {
-                    Block::Plain(id) => {
-                        builder.push_block(position, &self.region.mapping[id as usize])
+                    Block::Plain(id, count) => {
+                        builder.push_row(position, &self.region.mapping[id as usize], count)
                     }
                     Block::Head(state, profile) => {
                         builder.push_head(position, state, profile, true)
@@ -1359,7 +1454,7 @@ impl<'a> Packed<'a> {
 
     fn visit_parallel<F: Fn() -> Result<(), String>>(
         &self,
-        input: &mut Input<'_, F>,
+        input: &mut Input<'_, F, impl Read>,
         builder: &mut CompactBlocksBuilder,
         workers: usize,
         speed_first: bool,
@@ -1395,7 +1490,7 @@ impl<'a> Packed<'a> {
             |(offsets, packed), cancelled| {
                 let mut blocks = Vec::new();
                 blocks
-                    .try_reserve_exact(offsets.len() * GROUP)
+                    .try_reserve(offsets.len())
                     .map_err(|e| e.to_string())?;
                 let mut heads = Vec::new();
                 let mut signs = Vec::new();
@@ -1403,7 +1498,10 @@ impl<'a> Packed<'a> {
                     crate::parallel::check_cancelled(cancelled)?;
                     self.unpack(offset, bytes, |position, block| {
                         match block {
-                            Block::Plain(id) => blocks.push((position, id)),
+                            Block::Plain(id, count) => {
+                                blocks.try_reserve(1).map_err(|e| e.to_string())?;
+                                blocks.push((position, id, count));
+                            }
                             Block::Head(state, profile) => heads.push((position, state, profile)),
                             Block::Sign(state, text) => signs.push((position, state, text)),
                         }
@@ -1413,8 +1511,8 @@ impl<'a> Packed<'a> {
                 Ok((blocks, heads, signs))
             },
             |(blocks, heads, signs)| {
-                for (position, id) in blocks {
-                    builder.push_block(position, &self.region.mapping[id as usize])?;
+                for (position, id, count) in blocks {
+                    builder.push_row(position, &self.region.mapping[id as usize], count)?;
                 }
                 for (position, state, profile) in heads {
                     builder.push_head(position, state, profile, true)?;

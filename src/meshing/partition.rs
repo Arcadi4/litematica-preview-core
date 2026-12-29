@@ -25,14 +25,12 @@ impl CompactBlocks {
         // absolute positions, or any empty cells in the source volume.
         let mut chunks = Vec::new();
         for &((x, y, z), ref blocks, ref entities) in &self.chunks {
-            let ChunkBlocks::Packed(blocks) = blocks else {
-                unreachable!("chunked sources store packed blocks");
-            };
+            let blocks = blocks.partition_records();
             // Bit 4 of each local axis chooses the child. Clearing just those
             // bits rebases the record without touching its resolved palette ID.
             const CHILD_BITS: u64 = (16 << X_SHIFT) | (16 << Y_SHIFT) | (16 << Z_SHIFT);
             let blocks = split(
-                blocks,
+                &blocks,
                 |block| octant(block_axes(block)),
                 |block| block & !CHILD_BITS,
                 current,
@@ -79,12 +77,10 @@ impl CompactBlocks {
                 current()?;
             }
             occupied += blocks.len();
-            let ChunkBlocks::Packed(blocks) = blocks else {
-                unreachable!("chunked sources store packed blocks");
-            };
             if blocks.len() < DENSE {
                 continue;
             }
+            let blocks = blocks.partition_records();
             let bands = blocks.chunks_exact(blocks.len() / 4).filter(|band| {
                 states.clear();
                 band.iter().take(128).any(|&block| {
@@ -98,6 +94,16 @@ impl CompactBlocks {
         }
         // One detailed corner should not force smaller jobs on a whole build.
         Ok(varied > occupied / 2)
+    }
+}
+
+impl ChunkBlocks {
+    fn partition_records(&self) -> Cow<'_, [IndexedBlock]> {
+        match self {
+            Self::Packed(blocks) => Cow::Borrowed(blocks),
+            Self::Rows(rows) => Cow::Owned(rows.packed()),
+            Self::Absolute(_) => unreachable!("chunked sources use local coordinates"),
+        }
     }
 }
 

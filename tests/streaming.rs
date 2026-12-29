@@ -1228,3 +1228,110 @@ fn taking_the_atlas_first_leaves_no_batch_publishing_it() {
     );
     assert!(stream.next(&current).unwrap().is_none());
 }
+
+#[test]
+fn seekable_rows_preserve_chunk_borders_counts_and_remeshing() {
+    use litematica_preview_core::{MeshStream, decode_litematic_reader, decode_with_options};
+    use nucleation::formats::limits::DecodeLimits;
+    let pack = fixtures::test_pack();
+    let limits = DecodeLimits::default();
+    let palette = [
+        "minecraft:stone",
+        "minecraft:air",
+        "minecraft:glass",
+        "minecraft:ice",
+        "minecraft:water",
+    ];
+    let occupied: Vec<_> = (0..263 * 3 * 2)
+        .map(|i| (i, (i / 29) % palette.len()))
+        .collect();
+    let striped = root(vec![(
+        "Main",
+        region([-263, 3, 2], [259, -1, -1], &palette, &occupied),
+    )]);
+    let current = || Ok(());
+    for document in [striped, overlap_root(&["default", "Z", "M", "A"])] {
+        let data = encoded(&document);
+        for chunk_size in [Some(16), Some(256), None] {
+            let options = PreviewOptions {
+                chunk_size,
+                ..Default::default()
+            };
+            let expected = decode_with_options(&data, &limits, options, current).unwrap();
+            let actual =
+                decode_litematic_reader(std::io::Cursor::new(&data), &limits, options, current)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(actual.metadata(), expected.metadata());
+            assert_eq!(actual.content_origin(), expected.content_origin());
+            assert_eq!(actual.content_dimensions(), expected.content_dimensions());
+            assert_eq!(actual.block_count(), expected.block_count());
+            let counts = |source: &litematica_preview_core::DecodedSchematic| {
+                let mut counts = source.block_counts();
+                counts.sort_unstable();
+                counts
+            };
+            assert_eq!(counts(&actual), counts(&expected));
+            let mut a = MeshStream::new(&actual, &pack, &mesh_config(), 2, &current).unwrap();
+            let mut b = MeshStream::new(&expected, &pack, &mesh_config(), 2, &current).unwrap();
+            assert_eq!(a.batch_count(), b.batch_count());
+            let triangles = |batch: &MeshBatch| {
+                let mut values = support::packed_triangles(batch);
+                support::sort_triangles(&mut values);
+                values
+            };
+            for i in 0..a.batch_count() {
+                let batch = a.next(&current).unwrap().unwrap();
+                let reference = b.next(&current).unwrap().unwrap();
+                assert_eq!(batch.chunk_coord, reference.chunk_coord);
+                assert_eq!(triangles(&batch), triangles(&reference));
+                let replay = a.remesh(i, &current).unwrap();
+                assert!(replay.textures.is_empty());
+                assert_eq!(triangles(&batch), triangles(&replay));
+            }
+        }
+    }
+}
+
+#[test]
+fn seekable_input_checks_limits_integrity_and_cancellation() {
+    use litematica_preview_core::{DecodeFailure, decode_litematic_reader};
+    use nucleation::formats::limits::DecodeLimits;
+    use std::io::Cursor;
+
+    let options = PreviewOptions::default();
+    let mut limits = DecodeLimits::default();
+    let mut bytes = encoded(&single_block());
+    let current = || Ok(());
+    let open = |bytes: &[u8], limits: &DecodeLimits| {
+        decode_litematic_reader(Cursor::new(bytes), limits, options, current)
+    };
+    assert!(open(b"not gzip", &limits).unwrap().is_none());
+    assert!(
+        open(&gzip(&raw(&NbtCompound::new())), &limits)
+            .unwrap()
+            .is_none()
+    );
+    limits.max_input_bytes = bytes.len() - 1;
+    assert!(matches!(
+        open(&bytes, &limits),
+        Err(DecodeFailure::Limit(_))
+    ));
+    limits.max_input_bytes += 1;
+    let checks = Cell::new(0);
+    let cancelled = decode_litematic_reader(Cursor::new(&bytes), &limits, options, || {
+        checks.set(checks.get() + 1);
+        if checks.get() > 3 {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(cancelled.err().unwrap().to_string(), "cancelled");
+    let crc = bytes.len() - 8;
+    bytes[crc] ^= 1;
+    assert!(matches!(
+        open(&bytes, &limits),
+        Err(DecodeFailure::Format(_))
+    ));
+}

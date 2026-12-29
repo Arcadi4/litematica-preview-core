@@ -20,6 +20,7 @@ pub(crate) mod builder;
 pub(crate) mod font;
 pub(crate) mod light;
 mod partition;
+mod rows;
 pub(crate) mod sign_board;
 
 type ChunkCoord = (i32, i32, i32);
@@ -132,11 +133,13 @@ pub(crate) struct EntityInstance {
 /// can span further than the packed axis range describes.
 enum ChunkBlocks {
     Packed(Vec<IndexedBlock>),
+    Rows(rows::Rows),
     Absolute(Vec<(BlockPosition, u32)>),
 }
 
 /// Occupied records translated back to absolute positions, without copying.
 enum Records<'a> {
+    Rows(rows::RowIter<'a>),
     Packed {
         origin: [i32; 3],
         blocks: std::slice::Iter<'a, IndexedBlock>,
@@ -149,6 +152,7 @@ impl Iterator for Records<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            Self::Rows(rows) => rows.next(),
             Self::Packed { origin, blocks } => blocks
                 .next()
                 .map(|&packed| (block_position(packed, *origin), block_index(packed))),
@@ -165,6 +169,7 @@ impl Iterator for Records<'_> {
 impl ExactSizeIterator for Records<'_> {
     fn len(&self) -> usize {
         match self {
+            Self::Rows(rows) => rows.remaining,
             Self::Packed { blocks, .. } => blocks.len(),
             Self::Absolute(blocks) => blocks.len(),
         }
@@ -174,6 +179,7 @@ impl ExactSizeIterator for Records<'_> {
 impl ChunkBlocks {
     fn len(&self) -> usize {
         match self {
+            Self::Rows(rows) => rows.len,
             Self::Packed(blocks) => blocks.len(),
             Self::Absolute(blocks) => blocks.len(),
         }
@@ -203,6 +209,7 @@ impl ChunkBlocks {
     /// chunk Vecs would carry slack a preview holds for its whole life.
     fn shrink(&mut self) {
         match self {
+            Self::Rows(rows) => rows.spans.shrink_to_fit(),
             Self::Packed(blocks) => blocks.shrink_to_fit(),
             Self::Absolute(blocks) => blocks.shrink_to_fit(),
         }
@@ -210,6 +217,7 @@ impl ChunkBlocks {
 
     fn records(&self, origin: [i32; 3]) -> Records<'_> {
         match self {
+            Self::Rows(rows) => rows.records(origin, i64::MIN, i64::MAX),
             Self::Packed(blocks) => Records::Packed {
                 origin,
                 blocks: blocks.iter(),
@@ -222,6 +230,7 @@ impl ChunkBlocks {
     /// y-z-x order, so the band is two binary searches rather than a scan.
     fn y_band(&self, origin: [i32; 3], min_y: i64, max_y: i64) -> Records<'_> {
         let (start, end) = match self {
+            Self::Rows(rows) => return rows.records(origin, min_y, max_y),
             Self::Packed(blocks) => {
                 let height =
                     |&packed: &IndexedBlock| i64::from(block_axes(packed).1) + i64::from(origin[1]);
@@ -239,6 +248,7 @@ impl ChunkBlocks {
             }
         };
         match self {
+            Self::Rows(_) => unreachable!(),
             Self::Packed(blocks) => Records::Packed {
                 origin,
                 blocks: blocks[start..end].iter(),
@@ -251,6 +261,13 @@ impl ChunkBlocks {
     /// aliases to their global palette entries.
     fn sort(&mut self, order: Option<&[(usize, u32)]>) {
         match self {
+            Self::Rows(rows) => {
+                if !rows.resolve(order.expect("Litematic source ranks")) {
+                    *self = Self::Packed(rows.packed());
+                    self.sort(order);
+                }
+                return;
+            }
             Self::Packed(blocks) => {
                 match order {
                     // Stable ties preserve additive entries; streamed aliases
@@ -312,6 +329,7 @@ pub(crate) struct CompactBlocksBuilder {
     pub(crate) metadata: crate::SchematicMetadata,
     saved_bounds: Option<nucleation::BoundingBox>,
     chunks: HashMap<ChunkCoord, ChunkBlocks>,
+    rows: bool,
     entities: HashMap<ChunkCoord, Vec<EntityInstance>>,
     palette: Vec<InputBlock>,
     states: HashMap<BlockState, u32>,
@@ -340,6 +358,7 @@ impl CompactBlocksBuilder {
             metadata: crate::SchematicMetadata::default(),
             saved_bounds: None,
             chunks: HashMap::new(),
+            rows: false,
             entities: HashMap::new(),
             palette: Vec::new(),
             states: HashMap::new(),
@@ -426,23 +445,6 @@ impl CompactBlocksBuilder {
         Ok(remap)
     }
 
-    pub(crate) fn push_block(
-        &mut self,
-        position: BlockPosition,
-        entry: &PaletteEntry,
-    ) -> Result<(), String> {
-        if entry.counted {
-            self.block_count = self
-                .block_count
-                .checked_add(1)
-                .ok_or("Block count exceeds i64.")?;
-        }
-        if let Some(index) = entry.index {
-            self.push_index(position, index, true)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn push_entity(&mut self, entity: &Entity) -> Result<(), String> {
         let (x, y, z) = entity.position;
         // Finite positions outside `i32` saturate to a cell without a usable
@@ -520,7 +522,7 @@ impl CompactBlocksBuilder {
         player_heads::apply_profile(&mut block, profile);
         let index = self.input_index(block)?;
         let index = self.source_index(index)?;
-        self.push_index(position, index, true)
+        self.push_index(position, index)
     }
 
     /// Push a sign block whose input carries the block entity's board text,
@@ -542,7 +544,7 @@ impl CompactBlocksBuilder {
         sign_text::apply(&mut block, text);
         let index = self.input_index(block)?;
         let index = self.source_index(index)?;
-        self.push_index(position, index, true)
+        self.push_index(position, index)
     }
 
     fn input_index(&mut self, block: InputBlock) -> Result<u32, String> {
@@ -566,12 +568,10 @@ impl CompactBlocksBuilder {
         Ok(())
     }
 
-    fn push_index(
-        &mut self,
-        position: BlockPosition,
-        index: u32,
-        occupied: bool,
-    ) -> Result<(), String> {
+    fn push_index(&mut self, position: BlockPosition, index: u32) -> Result<(), String> {
+        if self.rows {
+            return self.insert_row(position, index, 1);
+        }
         match self.chunk_size {
             Some(size) => {
                 let coord = chunk_coord(position, size);
@@ -600,14 +600,16 @@ impl CompactBlocksBuilder {
                 chunk.push_absolute((position, index))?;
             }
         }
-        if occupied {
-            for (axis, value) in [position.x, position.y, position.z].into_iter().enumerate() {
-                self.tight_min[axis] = self.tight_min[axis].min(value);
-                self.tight_max[axis] = self.tight_max[axis].max(value);
-            }
-            self.has_blocks = true;
-        }
+        self.include(position);
         Ok(())
+    }
+
+    fn include(&mut self, position: BlockPosition) {
+        for (axis, value) in [position.x, position.y, position.z].into_iter().enumerate() {
+            self.tight_min[axis] = self.tight_min[axis].min(value);
+            self.tight_max[axis] = self.tight_max[axis].max(value);
+        }
+        self.has_blocks = true;
     }
 
     pub(crate) fn finish(self) -> CompactBlocks {
@@ -788,7 +790,7 @@ impl CompactBlocks {
                     },
                     |converted| {
                         for (position, index) in converted {
-                            builder.push_index(position, index, true)?;
+                            builder.push_index(position, index)?;
                         }
                         Ok(())
                     },
@@ -812,7 +814,7 @@ impl CompactBlocks {
                         {
                             continue;
                         }
-                        builder.push_index(BlockPosition::new(x, y, z), index, true)?;
+                        builder.push_index(BlockPosition::new(x, y, z), index)?;
                     }
                 }
             }
@@ -853,6 +855,11 @@ impl CompactBlocks {
         let mut counts = vec![0u64; self.palette.len()];
         for (_, blocks, _) in &self.chunks {
             match blocks {
+                ChunkBlocks::Rows(rows) => {
+                    for row in &rows.spans {
+                        counts[row.index as usize] += row.len() as u64;
+                    }
+                }
                 ChunkBlocks::Packed(blocks) => {
                     for &block in blocks {
                         counts[block_index(block) as usize] += 1;

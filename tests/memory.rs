@@ -186,6 +186,53 @@ fn sparse_preview_avoids_dense_volume_and_explicit_decode_avoids_a_second_array(
     }
 
     let volume = 256 * 32 * 256;
+    let bytes = litematic(volume);
+    let limits = nucleation::formats::limits::DecodeLimits::default();
+    let options = PreviewOptions {
+        chunk_size: Some(32),
+        ..Default::default()
+    };
+    for seekable in [false, true] {
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let current = || Ok(());
+        let source = if seekable {
+            litematica_preview_core::decode_litematic_reader(
+                std::io::Cursor::new(&bytes),
+                &limits,
+                options,
+                current,
+            )
+            .unwrap()
+            .unwrap()
+        } else {
+            litematica_preview_core::decode_with_options(&bytes, &limits, options, current).unwrap()
+        };
+        let retained = LIVE.load(Ordering::Relaxed).saturating_sub(baseline);
+        let mut stream = litematica_preview_core::MeshStream::new(
+            &source,
+            &pack,
+            &litematica_preview_core::mesh_config(),
+            1,
+            &current,
+        )
+        .unwrap();
+        let first = stream.next(&current).unwrap().unwrap();
+        let elapsed = started.elapsed();
+        let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+        eprintln!(
+            "solid {volume} cells: seekable={seekable} first={elapsed:?} retained={retained} peak={peak}"
+        );
+        assert_eq!(first.info.block_count as usize, volume);
+        assert_eq!(first.chunk_coord, Some((0, 0, 0)));
+        assert!(first.info.triangle_count > 0);
+        if seekable {
+            // A materialized block per cell would retain 16 MiB before the first batch.
+            assert!(retained < 1024 * 1024, "{retained} retained bytes");
+            assert!(peak < 8 * 1024 * 1024, "{peak} peak bytes");
+        }
+    }
     let dense_bytes = volume * std::mem::size_of::<usize>();
     for (format, bytes) in [("litematic", litematic(volume)), ("sponge", sponge(volume))] {
         let baseline = LIVE.load(Ordering::Relaxed);

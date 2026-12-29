@@ -11,6 +11,7 @@ use super::bounded_nbt;
 #[path = "litematic_stream.rs"]
 mod stream;
 pub use stream::read_litematic_metadata;
+pub(super) use stream::read_seekable;
 
 struct PreparedRegion {
     name: String,

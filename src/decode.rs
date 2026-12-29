@@ -126,6 +126,28 @@ impl DecodeFailure {
     }
 }
 
+/// Read a seekable Litematic from the beginning, without buffering the file.
+/// Both gzip passes finish before returning. Chunked sources retain occupied
+/// spans for on-demand expansion by [`crate::MeshStream`], not the reader.
+/// `None` means the input was not recognized. A recognized but corrupt file
+/// is an error. The input must remain unchanged during the call.
+pub fn decode_litematic_reader(
+    reader: impl std::io::Read + std::io::Seek,
+    limits: &DecodeLimits,
+    options: crate::PreviewOptions,
+    current: impl Fn() -> Result<(), String>,
+) -> Result<Option<crate::DecodedSchematic>, DecodeFailure> {
+    options.validate().map_err(DecodeFailure::Format)?;
+    current().map_err(DecodeFailure::Format)?;
+    let source = litematic::read_seekable(reader, limits, options, &current)
+        .map_err(DecodeFailure::classify)?;
+    current().map_err(DecodeFailure::Format)?;
+    Ok(source.map(|source| crate::DecodedSchematic {
+        source,
+        warnings: Vec::new(),
+    }))
+}
+
 /// Decode a schematic with structural, addressability, and stack-safety checks,
 /// including the supported compatibility fallbacks.
 ///

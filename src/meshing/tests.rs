@@ -506,6 +506,9 @@ fn preview_cell_bounds_use_the_source_grid_not_the_occupied_extent() {
 fn adaptive_split_matches_direct_decode_across_negative_borders_and_overlaps() {
     fn build(size: i32) -> CompactBlocks {
         let mut builder = CompactBlocksBuilder::new(Some(size)).unwrap();
+        if size == 32 {
+            builder.retain_rows();
+        }
         let palette: Vec<_> = (0..64)
             .map(|i| BlockState::new(&format!("test:state_{i}")))
             .collect();
@@ -516,7 +519,7 @@ fn adaptive_split_matches_direct_decode_across_negative_borders_and_overlaps() {
                 for x in -32..0 {
                     let state = (x + 32 + (z + 32) / 4 * 32) as usize % entries.len();
                     builder
-                        .push_block(BlockPosition::new(x, y, z), &entries[state])
+                        .push_row(BlockPosition::new(x, y, z), &entries[state], 1)
                         .unwrap();
                 }
             }
@@ -524,7 +527,7 @@ fn adaptive_split_matches_direct_decode_across_negative_borders_and_overlaps() {
         builder.begin_source().unwrap();
         let overlap = builder.register_palette(&palette[..1]).unwrap();
         builder
-            .push_block(BlockPosition::new(-17, -16, -16), &overlap[0])
+            .push_row(BlockPosition::new(-17, -16, -16), &overlap[0], 1)
             .unwrap();
         builder.add_block_entities(2).unwrap();
         for pos in [
