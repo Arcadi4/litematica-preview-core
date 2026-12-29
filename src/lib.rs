@@ -120,11 +120,11 @@ impl PreviewOptions {
         {
             return Err("The chunk size must be 16, 32, 64, 128 or 256 blocks.".into());
         }
-        let max = max_worker_threads();
         if let Some(count) = self.thread_count {
             if self.chunk_size.is_none() {
                 return Err("Parallel preview requires chunking to be enabled.".into());
             }
+            let max = max_worker_threads();
             if !(2..=max).contains(&count) {
                 return Err(format!("The worker thread count must be from 2 to {max}."));
             }
@@ -138,7 +138,11 @@ impl PreviewOptions {
 
 /// Maximum supported worker count for opt-in parallel preparation and meshing.
 pub fn max_worker_threads() -> u8 {
-    std::thread::available_parallelism().map_or(1, |count| count.get().min(8)) as u8
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |count| count.get().min(8)) as u8
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -168,12 +172,30 @@ pub fn load_chunks(
     data: &[u8],
     pack: &ResourcePackSource,
     options: PreviewOptions,
-    mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
-    mut on_progress: impl FnMut(usize, usize) -> Result<(), String>,
+    consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    on_progress: impl FnMut(usize, usize) -> Result<(), String>,
     current: impl Fn() -> Result<(), String>,
 ) -> Result<PreviewInfo, String> {
     let source = decode_with_options(data, &decode::preview_limits(), options, &current)
         .map_err(|error| error.to_string())?;
+    load_decoded_chunks(&source, pack, options, consume, on_progress, current)
+}
+
+/// Deliver batches as in [`load_chunks`] from a source decoded once with
+/// [`decode_with_options`]. Each call publishes fresh textures for `pack`.
+/// The source keeps its decoded or adapted chunk grid regardless of `options`.
+/// Leave `thread_count` unset to mesh chunks sequentially on the calling thread.
+/// A callback error stops delivery and leaves the source available for reuse.
+pub fn load_decoded_chunks(
+    source: &DecodedSchematic,
+    pack: &ResourcePackSource,
+    options: PreviewOptions,
+    mut consume: impl FnMut(MeshBatch) -> Result<(), String>,
+    mut on_progress: impl FnMut(usize, usize) -> Result<(), String>,
+    current: impl Fn() -> Result<(), String>,
+) -> Result<PreviewInfo, String> {
+    options.validate()?;
+    current()?;
     let block_count = source.block_count();
     let block_entity_count = source.block_entity_count();
     if block_count == 0 {
