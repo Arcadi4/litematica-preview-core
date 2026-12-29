@@ -8,6 +8,9 @@ use schematic_mesher::BlockPosition;
 use crate::batch::{CutGroup, CutSide, Liquid, MeshPart, Quantizer};
 use crate::shading::{PartClass, SHADER_VERTEX_STRIDE};
 
+#[cfg(feature = "serde")]
+mod serde;
+
 /// Bytes of a vertex behind its position.
 pub(crate) const SURFACE_STRIDE: usize = SHADER_VERTEX_STRIDE - 8;
 
@@ -16,6 +19,9 @@ pub(crate) const SURFACE_STRIDE: usize = SHADER_VERTEX_STRIDE - 8;
 /// Shader packs sample the atlas, so these faces cannot merge like those of
 /// [`MeshBatch::caps`](crate::MeshBatch::caps), and written out they would more than double a
 /// batch of shallow terrain. They stay rows of blocks until [`Self::expose`] writes one cut.
+///
+/// The `serde` feature supports transfers between copies of the same build.
+/// The serialized representation is not a stable storage format.
 #[derive(Default)]
 pub struct ShadedCaps {
     origin: [f32; 3],
@@ -70,6 +76,7 @@ impl ShadedFace {
 }
 
 /// The faces a block shows from above and from below.
+#[cfg_attr(feature = "serde", derive(::serde::Serialize, ::serde::Deserialize))]
 struct CapModel {
     tops: Range<usize>,
     bottoms: Range<usize>,
@@ -77,6 +84,7 @@ struct CapModel {
 
 /// Neighbouring blocks along x that share a model.
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(::serde::Serialize, ::serde::Deserialize))]
 struct Row {
     x: i32,
     z: i32,

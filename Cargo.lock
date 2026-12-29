@@ -617,6 +617,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 name = "litematica-preview-core"
 version = "0.5.5"
 dependencies = [
+ "bincode",
  "flate2",
  "image",
  "lz4_flex",
@@ -625,6 +626,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "schematic-mesher",
+ "serde",
  "serde_json",
  "zip 9.10.1",
 ]
