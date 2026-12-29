@@ -10,7 +10,10 @@ use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 
 use super::bounded_nbt::gzip_root;
 
-pub(super) fn read(data: &[u8], limits: &DecodeLimits) -> Result<UniversalSchematic, String> {
+pub(super) fn read(
+    data: &[u8],
+    limits: &DecodeLimits,
+) -> Result<(UniversalSchematic, super::DenseFormat), String> {
     let root = gzip_root(data, limits)?;
     let schem = root.get::<_, &NbtCompound>("Schematic").unwrap_or(&root);
     let version = schem.get::<_, i32>("Version").map_err(|e| e.to_string())?;
@@ -73,8 +76,12 @@ pub(super) fn read(data: &[u8], limits: &DecodeLimits) -> Result<UniversalSchema
     }
 
     let mut schematic = UniversalSchematic::new("Unnamed".into());
+    let mut named = false;
+    let mut date = None;
     if let Ok(metadata) = schem.get::<_, &NbtCompound>("Metadata") {
         schematic.metadata.name = metadata.get::<_, &str>("Name").ok().map(str::to_owned);
+        named = schematic.metadata.name.is_some();
+        date = metadata.get::<_, i64>("Date").ok();
         schematic.metadata.author = metadata.get::<_, &str>("Author").ok().map(str::to_owned);
         schematic.metadata.description = metadata
             .get::<_, &str>("Description")
@@ -181,7 +188,14 @@ pub(super) fn read(data: &[u8], limits: &DecodeLimits) -> Result<UniversalSchema
     schematic.add_region(region);
     drop(root);
     super::validate_with_implicit_air(&schematic, limits)?;
-    Ok(schematic)
+    Ok((
+        schematic,
+        super::DenseFormat::Sponge {
+            version,
+            named,
+            date,
+        },
+    ))
 }
 
 fn optional_list<'a>(compound: &'a NbtCompound, key: &str) -> Result<Option<&'a NbtList>, String> {
@@ -320,6 +334,34 @@ mod tests {
     }
 
     #[test]
+    fn preview_uses_sponge_date_and_preserves_only_real_names() {
+        let mut root = fixture(3, &[("minecraft:stone", 0)], &[0], (1, 1, 1));
+        root.insert("DataVersion", 3955);
+        let mut metadata = NbtCompound::new();
+        metadata.insert("Author", "Alex");
+        metadata.insert("Date", 1_700_000_000_000i64);
+        for name in [None, Some("Unnamed")] {
+            if let Some(name) = name {
+                metadata.insert("Name", name);
+            }
+            root.insert("Metadata", metadata.clone());
+            let decoded = crate::decode_with_options(
+                &encode(&root),
+                &DecodeLimits::default(),
+                crate::PreviewOptions::default(),
+                || Ok(()),
+            )
+            .unwrap();
+            let details = decoded.metadata();
+            assert_eq!(details.name.as_deref(), name);
+            assert_eq!(details.author.as_deref(), Some("Alex"));
+            assert_eq!(details.created_ms, Some(1_700_000_000_000));
+            assert_eq!(details.format_version, Some(3));
+            assert_eq!(details.data_version, Some(3955));
+        }
+    }
+
+    #[test]
     fn both_layouts_and_wrappers_preserve_numeric_palette_order_and_bounds() {
         for version in [2, 3] {
             for wrapped in [false, true] {
@@ -336,7 +378,7 @@ mod tests {
                     root = schem;
                 }
                 let bytes = encode(&root);
-                let actual = read(&bytes, &DecodeLimits::default()).unwrap();
+                let (actual, _) = read(&bytes, &DecodeLimits::default()).unwrap();
                 let expected = from_schematic_bounded(&bytes, &DecodeLimits::default()).unwrap();
                 assert_eq!(actual.default_region.count_blocks(), 3);
                 assert_eq!(actual.get_dimensions(), expected.get_dimensions());
@@ -364,7 +406,7 @@ mod tests {
             .map(|(name, id)| (name.as_str(), *id))
             .collect();
         let bytes = encode(&fixture(3, &borrowed, &[-128, 1, 0], (2, 1, 1)));
-        let actual = read(&bytes, &DecodeLimits::default()).unwrap();
+        let (actual, _) = read(&bytes, &DecodeLimits::default()).unwrap();
         assert_eq!(actual.get_block(0, 0, 0), actual.get_block(1, 0, 0));
         assert_eq!(actual.get_block(0, 0, 0).unwrap().name, "minecraft:stone");
         assert_eq!(actual.default_region.count_blocks(), 2);
@@ -431,7 +473,7 @@ mod tests {
             max_palette_entries: 3,
             ..DecodeLimits::default()
         };
-        let actual = read(&encode(&root), &limits).unwrap();
+        let (actual, _) = read(&encode(&root), &limits).unwrap();
         assert_eq!(actual.get_block(0, 0, 0).unwrap().name, "minecraft:stone");
         assert_eq!(actual.default_region.count_blocks(), 1);
         let root = fixture(3, &[("minecraft:stone", 0)], &[0], (1, 1, 1));
@@ -442,6 +484,7 @@ mod tests {
         assert_eq!(
             read(&encode(&root), &limits)
                 .unwrap()
+                .0
                 .default_region
                 .count_blocks(),
             1
@@ -469,7 +512,7 @@ mod tests {
             .map(|(name, id)| (name.as_str(), *id))
             .collect();
         let bytes = encode(&fixture(3, &borrowed, &data, (count as i16, 1, 1)));
-        let actual = read(&bytes, &limits).unwrap();
+        let (actual, _) = read(&bytes, &limits).unwrap();
         assert_eq!(actual.default_region.count_blocks(), count);
         for (index, (name, _)) in palette.iter().enumerate() {
             assert_eq!(
@@ -492,7 +535,7 @@ mod tests {
         let mut metadata = NbtCompound::new();
         metadata.insert("mc_version", 3465i32);
         root.insert("Metadata", metadata);
-        let actual = read(&encode(&root), &DecodeLimits::default()).unwrap();
+        let (actual, _) = read(&encode(&root), &DecodeLimits::default()).unwrap();
         assert_eq!(actual.metadata.mc_version, Some(3465));
         assert_eq!(actual.metadata.source_data_version, None);
     }
@@ -565,7 +608,7 @@ mod tests {
             root.insert("NucleationTest", test);
             root.insert("Schematic", schem);
             let bytes = encode(&root);
-            let actual = read(&bytes, &DecodeLimits::default()).unwrap();
+            let (actual, _) = read(&bytes, &DecodeLimits::default()).unwrap();
             let expected = from_schematic_bounded(&bytes, &DecodeLimits::default()).unwrap();
             assert_eq!(actual.metadata, expected.metadata);
             assert_eq!(actual.metadata.mc_version, Some(3465));

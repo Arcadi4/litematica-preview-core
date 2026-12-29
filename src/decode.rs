@@ -20,6 +20,7 @@ use crate::meshing::CompactBlocks;
 pub(crate) mod bounded_nbt;
 #[path = "litematic.rs"]
 mod litematic;
+pub use litematic::read_litematic_metadata;
 #[path = "mca.rs"]
 pub(crate) mod mca;
 #[path = "schematic.rs"]
@@ -142,6 +143,60 @@ pub fn decode(bytes: &[u8]) -> Result<UniversalSchematic, DecodeFailure> {
     Err(DecodeFailure::format(UNREADABLE))
 }
 
+/// Keep the successful reader's identity alongside the dense result. Some
+/// importers insert a name even when the source has none.
+enum DenseFormat {
+    Sponge {
+        version: i32,
+        named: bool,
+        date: Option<i64>,
+    },
+    Bedrock,
+    Snapshot(i32),
+    StructureSnbt,
+    Classic,
+    World,
+    StructureNbt,
+    Anvil,
+}
+
+impl DenseFormat {
+    fn apply(self, metadata: &mut crate::SchematicMetadata) {
+        let named = match self {
+            Self::Sponge { named, .. } => named,
+            Self::Classic => metadata.name.as_deref() != Some("Classic Schematic"),
+            Self::Snapshot(_) => true,
+            _ => false,
+        };
+        if !named {
+            metadata.name = None;
+        }
+        metadata.format = match self {
+            Self::Sponge { version, date, .. } => {
+                metadata.format_version = Some(version);
+                metadata.created_ms = metadata.created_ms.or(date);
+                "Sponge"
+            }
+            Self::Bedrock => "Bedrock Structure",
+            Self::Snapshot(version) => {
+                metadata.format_version = Some(version);
+                "Nucleation Snapshot"
+            }
+            Self::StructureSnbt => "Java Structure (SNBT)",
+            Self::Classic => "Classic Schematic",
+            Self::World => "Java World",
+            Self::StructureNbt => "Java Structure (NBT)",
+            Self::Anvil => {
+                // The normalized preview parcel is not the full saved region.
+                metadata.dimensions = None;
+                // Nucleation substitutes 3700 for an absent chunk DataVersion.
+                metadata.data_version = metadata.data_version.filter(|version| *version != 3700);
+                "Anvil Region"
+            }
+        };
+    }
+}
+
 /// Decode into compact spatial groups plus any reader warnings.
 ///
 /// `limits` are the caller's content quotas and are applied to every reader,
@@ -157,8 +212,17 @@ pub(crate) fn decode_preview(
     limits
         .check_input(bytes)
         .map_err(|error| DecodeFailure::limit(error.to_string()))?;
-    let compact = |schematic| {
-        CompactBlocks::from_schematic(schematic, chunk_size, thread_count, speed_first, current)
+    let compact = |schematic, format: DenseFormat| {
+        let mut source = CompactBlocks::from_schematic(
+            schematic,
+            chunk_size,
+            thread_count,
+            speed_first,
+            current,
+        )
+        .map_err(DecodeFailure::format)?;
+        format.apply(&mut source.metadata);
+        Ok::<_, DecodeFailure>(source)
     };
 
     match litematic::read_compact(
@@ -177,21 +241,15 @@ pub(crate) fn decode_preview(
 
     // Header-detected formats keep their terminal read-error semantics, so an
     // unrecognized file falls through to the remaining fallbacks.
-    if let Some(schematic) = read_dense(bytes, limits)? {
+    if let Some((schematic, format)) = read_dense(bytes, limits)? {
         current().map_err(DecodeFailure::format)?;
-        return Ok((
-            compact(schematic).map_err(DecodeFailure::format)?,
-            Vec::new(),
-        ));
+        return Ok((compact(schematic, format)?, Vec::new()));
     }
 
     if let Some(result) = structure_nbt::try_load(bytes, limits) {
         let schematic = result?;
         current().map_err(DecodeFailure::format)?;
-        return Ok((
-            compact(schematic).map_err(DecodeFailure::format)?,
-            Vec::new(),
-        ));
+        return Ok((compact(schematic, DenseFormat::StructureNbt)?, Vec::new()));
     }
 
     // Regions are read last: their records are the only source that needs the
@@ -199,7 +257,7 @@ pub(crate) fn decode_preview(
     if mca::is_mca(bytes) {
         let (schematic, warnings) = mca::load_mca_preview(bytes, limits)?;
         current().map_err(DecodeFailure::format)?;
-        return Ok((compact(schematic).map_err(DecodeFailure::format)?, warnings));
+        return Ok((compact(schematic, DenseFormat::Anvil)?, warnings));
     }
 
     Err(DecodeFailure::format(UNREADABLE))
@@ -211,7 +269,7 @@ pub(crate) fn decode_preview(
 fn read_dense(
     bytes: &[u8],
     limits: &DecodeLimits,
-) -> Result<Option<UniversalSchematic>, DecodeFailure> {
+) -> Result<Option<(UniversalSchematic, DenseFormat)>, DecodeFailure> {
     if let Some(schematic) = read_other_bounded(bytes, limits)? {
         return Ok(Some(schematic));
     }
@@ -231,7 +289,7 @@ fn read_any(
     if let Ok(schematic) = litematic::read(bytes, limits) {
         return Ok(Some(schematic));
     }
-    if let Some(schematic) = read_dense(bytes, limits)? {
+    if let Some((schematic, _)) = read_dense(bytes, limits)? {
         return Ok(Some(schematic));
     }
     if let Some(result) = structure_nbt::try_load(bytes, limits) {
@@ -247,14 +305,14 @@ fn read_any(
 fn read_other_bounded(
     bytes: &[u8],
     limits: &DecodeLimits,
-) -> Result<Option<UniversalSchematic>, DecodeFailure> {
+) -> Result<Option<(UniversalSchematic, DenseFormat)>, DecodeFailure> {
     limits
         .check_input(bytes)
         .map_err(|error| DecodeFailure::Limit(error.to_string()))?;
     let mut quota_failure = None;
     // A failed probe may be another format. Keep any quota failure until all
     // readers have had a chance to recognize the document successfully.
-    let mut accept = |result: Result<UniversalSchematic, String>| match result {
+    let mut accept = |result: Result<(UniversalSchematic, DenseFormat), String>| match result {
         Ok(schematic) => Some(schematic),
         Err(error) => {
             if let failure @ DecodeFailure::Limit(_) = DecodeFailure::classify(error) {
@@ -267,23 +325,31 @@ fn read_other_bounded(
         return Ok(Some(schematic));
     }
     if let Some(schematic) = accept(
-        mcstructure::from_mcstructure_bounded(bytes, limits).map_err(|error| error.to_string()),
+        mcstructure::from_mcstructure_bounded(bytes, limits)
+            .map(|source| (source, DenseFormat::Bedrock))
+            .map_err(|error| error.to_string()),
     ) {
         return Ok(Some(schematic));
     }
     if snapshot::SnapshotFormat.detect_bounded(bytes, limits) {
         return snapshot::from_snapshot_bounded(bytes, limits)
-            .map(Some)
+            .map(|source| {
+                // The bounded reader validated the NUSN header and version.
+                let version = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                Some((source, DenseFormat::Snapshot(version)))
+            })
             .map_err(|error| DecodeFailure::classify(error.to_string()));
     }
     if let Some(schematic) = accept(
         structure_snbt::from_structure_snbt_bounded(bytes, limits)
+            .map(|source| (source, DenseFormat::StructureSnbt))
             .map_err(|error| error.to_string()),
     ) {
         return Ok(Some(schematic));
     }
     if let Some(schematic) = accept(
         classic_schematic::from_classic_schematic_bounded(bytes, limits)
+            .map(|source| (source, DenseFormat::Classic))
             .map_err(|error| error.to_string()),
     ) {
         return Ok(Some(schematic));
@@ -291,7 +357,7 @@ fn read_other_bounded(
     if world::WorldZipFormat.detect_bounded(bytes, limits) {
         return world::WorldZipFormat
             .read_bounded(bytes, limits)
-            .map(Some)
+            .map(|source| Some((source, DenseFormat::World)))
             .map_err(|error| DecodeFailure::classify(error.to_string()));
     }
     quota_failure.map_or(Ok(None), Err)

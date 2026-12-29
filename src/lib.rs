@@ -20,12 +20,56 @@ mod sign_text;
 mod stream;
 use batch::BatchPacker;
 pub use batch::{CapRange, CutGroup, CutSide, Liquid, MeshBatch, MeshPart, Texture, VERTEX_STRIDE};
-pub use decode::{DecodeFailure, decode};
+pub use decode::{DecodeFailure, decode, read_litematic_metadata};
 pub use meshing::atlas::MaterialMaps;
 pub use regions::{PackAtlas, RegionSession, RegionSessionOptions, RegionSource, RegionStep};
 pub use shaded_caps::{CapRow, ExposedCaps, ShadedCaps};
 pub use shading::{BlockRule, PartClass, RenderLayer, SHADER_VERTEX_STRIDE, ShaderRules};
 pub use stream::MeshStream;
+
+/// File properties retained during preview decoding. Missing fields stay absent
+/// rather than taking the importer’s default name, version or current time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchematicMetadata {
+    /// Display name of the format recognized by the reader.
+    pub format: &'static str,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    /// Creation time in Unix milliseconds.
+    pub created_ms: Option<i64>,
+    /// Last modification time in Unix milliseconds.
+    pub modified_ms: Option<i64>,
+    /// Minecraft Java data version, independent of the file format version.
+    pub data_version: Option<i32>,
+    pub format_version: Option<i32>,
+    /// Saved X, Y, Z extents including air and gaps between regions. Absent
+    /// when the file has no saved bounds or the span cannot fit in `i32`.
+    pub dimensions: Option<[i32; 3]>,
+    /// Actual saved regions, including empty ones, not mesh chunks.
+    pub region_count: Option<u64>,
+    /// Decoded entities, excluding block entities.
+    pub entity_count: u64,
+}
+
+/// A Litematic file's own declarations, not a decoded schematic. Versions are
+/// available only if written before `Metadata`. Counts and bounds may be stale.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LitematicHeader {
+    pub format: &'static str,
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    /// Creation time in Unix milliseconds.
+    pub created_ms: Option<i64>,
+    /// Last modification time in Unix milliseconds.
+    pub modified_ms: Option<i64>,
+    pub data_version: Option<i32>,
+    pub format_version: Option<i32>,
+    pub dimensions: Option<[i32; 3]>,
+    pub region_count: Option<u64>,
+    pub blocks: Option<u64>,
+}
 
 /// Decoded occupied blocks and entities; mesh streams borrow this source.
 pub struct DecodedSchematic {
@@ -34,6 +78,11 @@ pub struct DecodedSchematic {
 }
 
 impl DecodedSchematic {
+    /// Saved properties, distinct from the occupied-block bounds.
+    pub fn metadata(&self) -> &SchematicMetadata {
+        &self.source.metadata
+    }
+
     /// Choose a single chunk edge before opening a preview stream. A 32-block
     /// source is split into 16-block chunks only for dense, varied builds.
     /// Existing 16-block sources pass through. Other layouts are unsupported.
