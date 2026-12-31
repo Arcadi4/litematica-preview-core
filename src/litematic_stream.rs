@@ -977,13 +977,13 @@ impl<'a, F: Fn() -> Result<(), String>, R: Read> Scan<'a, F, R> {
 }
 
 /// Read a Litematic hover header without decoding blocks or entities. At most
-/// 256 KiB of compressed input and 256 KiB of expanded NBT are read. Returns
-/// `None` on a read error or if `Metadata` does not fit in that prefix.
+/// 4 MiB of compressed input and 32 MiB of expanded NBT are read, because many
+/// files store `Metadata` after `Regions`. Skipped data is not retained.
+/// Returns `None` on a read error or if `Metadata` ends beyond either limit.
 /// Stops at the end of `Metadata`; this does not validate the rest of the file.
 pub fn read_litematic_metadata(reader: impl Read) -> Option<crate::LitematicHeader> {
-    const PREFIX: u64 = 256 * 1024;
-    let compressed = BufReader::new(reader.take(PREFIX));
-    let expanded = MultiGzDecoder::new(compressed).take(PREFIX);
+    let compressed = BufReader::new(reader.take(4 << 20));
+    let expanded = MultiGzDecoder::new(compressed).take(32 << 20);
     let limits = DecodeLimits::default();
     let input = Input::new(expanded, &limits, &|| Ok(()));
     Scan::new(input).root(true).ok().flatten()

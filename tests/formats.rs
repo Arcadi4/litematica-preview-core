@@ -219,18 +219,20 @@ fn hover_reads_only_the_header_and_accepts_both_block_count_encodings() {
 }
 
 #[test]
-fn hover_skips_small_regions_but_stops_at_the_expanded_prefix_limit() {
+fn hover_reads_metadata_after_regions_up_to_the_expanded_limit() {
     let mut regions = NbtCompound::new();
     let mut metadata = NbtCompound::new();
     metadata.insert("Name", "Late header");
     let mut root = NbtCompound::new();
     root.insert("Regions", regions.clone());
     root.insert("Metadata", metadata);
+    regions.insert("padding", NbtTag::ByteArray(vec![0; 31 << 20]));
+    root.insert("Regions", regions.clone());
     let bytes = gzip_nbt(&root);
     let header = read_litematic_metadata(bytes.as_slice()).unwrap();
     assert_eq!(header.name.as_deref(), Some("Late header"));
     assert_eq!(header.blocks, None);
-    regions.insert("padding", NbtTag::ByteArray(vec![0; 256 * 1024]));
+    regions.insert("padding", NbtTag::ByteArray(vec![0; 32 << 20]));
     root.insert("Regions", regions);
     let bytes = gzip_nbt(&root);
     assert!(read_litematic_metadata(bytes.as_slice()).is_none());
@@ -243,11 +245,11 @@ fn hover_bounds_compressed_input_even_when_members_expand_to_nothing() {
         .write(Vec::new(), flate2::Compression::fast())
         .finish()
         .unwrap();
-    let mut bytes = member.repeat(17);
+    let mut bytes = member.repeat(257);
     bytes.extend(gzip_nbt(&litematic(Vec::new())));
     let mut reader = std::io::Cursor::new(bytes);
     assert!(read_litematic_metadata(&mut reader).is_none());
-    assert!(reader.position() <= 256 * 1024);
+    assert!(reader.position() <= 4 << 20);
 }
 
 #[test]
