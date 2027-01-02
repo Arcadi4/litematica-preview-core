@@ -1880,6 +1880,107 @@ mod tests {
         }
     }
 
+    /// Region (0, 0) holding only `columns` of a world with water across every column edge.
+    fn flooded(columns: &[i32]) -> RegionSource {
+        let blocks: Vec<_> = (0..16)
+            .flat_map(|x| {
+                [
+                    ([x, 0, 4], "minecraft:stone"),
+                    ([x, 1, 4], "minecraft:water"),
+                ]
+            })
+            .collect();
+        let records: Vec<_> = columns
+            .iter()
+            .map(|&x| ((x, 0), zlib_record(&chunk_nbt(x, 0, &blocks))))
+            .collect();
+        RegionSource::Memory {
+            region: (0, 0),
+            bytes: region_bytes(&records).into(),
+        }
+    }
+
+    #[test]
+    fn replaced_regions_mesh_like_one_complete_region() {
+        let pack = crate::meshing::tests::test_pack();
+        let open = |source| {
+            RegionSession::open_columns([source], &pack, atlas(&pack), options(16), &|| Ok(()))
+                .unwrap()
+        };
+        // Quad order varies between sessions, even over the same blocks.
+        let signature = |batch: &MeshBatch| {
+            let stride = batch.vertex_stride as usize;
+            let mut parts: Vec<_> = batch
+                .parts
+                .iter()
+                .map(|part| {
+                    let end = part.vertex_offset + part.vertex_count as usize * stride;
+                    let bytes = &batch.geometry[part.vertex_offset..end];
+                    let mut vertices: Vec<_> = bytes.chunks_exact(stride).collect();
+                    vertices.sort_unstable();
+                    let cut = format!("{:?} {:?}", part.cut_side, part.cut_group);
+                    (part.texture_index, part.alpha_mode, cut, vertices.concat())
+                })
+                .collect();
+            parts.sort_unstable();
+            let textures: Vec<_> = batch.textures.iter().map(|texture| texture.index).collect();
+            (batch.origin, batch.extent, parts, textures)
+        };
+        let columns = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)];
+        let mut whole = open(flooded(&[0, 1, 2, 3, 4]));
+        let expected = request(&mut whole, columns);
+        assert!(!expected[0].textures.is_empty());
+
+        let mut moving = open(flooded(&[0, 1]));
+        let [first] = request(&mut moving, [columns[0]]);
+        assert_eq!(signature(&first), signature(&expected[0]));
+        // Column 2 is missing here, as at the edge of a partly read world.
+        let [edge] = request(&mut moving, [columns[1]]);
+        assert_ne!(signature(&edge), signature(&expected[1]));
+        moving.release(&[columns[1]]);
+
+        moving.set_regions([flooded(&[0, 1, 2, 3, 4])]);
+        assert!(moving.is_resident(columns[0]));
+        let rest = request(&mut moving, [columns[1], columns[2], columns[3]]);
+        for (batch, expected) in rest.iter().zip(&expected[1..]) {
+            assert_eq!(signature(batch), signature(expected));
+        }
+        assert_eq!(moving.info().triangle_count, whole.info().triangle_count);
+        assert_eq!(moving.bounds(), whole.bounds());
+        assert!(moving.take_warnings().is_empty());
+    }
+
+    #[test]
+    fn replacing_regions_keeps_requests_and_reports_sources_it_skips() {
+        let pack = crate::meshing::tests::test_pack();
+        let mut session =
+            RegionSession::open_columns([flooded(&[0])], &pack, atlas(&pack), options(16), &|| {
+                Ok(())
+            })
+            .unwrap();
+        session.set_requests(&[(0, 0, 0), (8, 0, 0), (9, 0, 0)]);
+        column_batch(&mut session);
+        let resident = session.info().triangle_count;
+
+        session.set_regions([flooded(&[7, 8, 9, 10])]);
+        assert_eq!(session.pending(), 2);
+        column_batch(&mut session);
+
+        session.set_regions([PathBuf::from("level.dat")]);
+        let warnings = session.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("level.dat"));
+        session.set_regions([] as [RegionSource; 0]);
+        session.set_requests(&[(20, 0, 0)]);
+        assert!(matches!(
+            session.step(&|| Ok(())).unwrap(),
+            RegionStep::Empty((20, 0, 0))
+        ));
+        assert!(session.take_warnings().is_empty());
+        assert!(session.info().triangle_count > resident);
+        assert!(session.is_resident((0, 0, 0)) && session.is_resident((8, 0, 0)));
+    }
+
     #[test]
     fn the_column_cache_is_bounded_and_a_re_request_re_decodes() {
         let Some(pack) = pack() else {
