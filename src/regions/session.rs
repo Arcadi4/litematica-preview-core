@@ -225,6 +225,20 @@ impl<'a> RegionSession<'a> {
         (min, [min[0] + size, min[1] + height, min[2] + size])
     }
 
+    /// Replaces the regions that later steps read, for another part of the same
+    /// world. Resident meshes, pending requests and texture indices stay valid.
+    ///
+    /// Meshing a chunk also reads the columns around it, so `regions` must hold
+    /// those records too. Decoded columns stay cached: blocks must not differ
+    /// from the regions replaced. Columns that had no readable record are
+    /// looked up again.
+    pub fn set_regions(&mut self, regions: impl IntoIterator<Item = impl Into<RegionSource>>) {
+        self.records.replace(regions);
+        self.loaded.retain(|_, column| column.is_some());
+        self.column_lru
+            .retain(|column| self.loaded.contains_key(column));
+    }
+
     /// Replaces the pending queue with `chunks` in the given order. Resident
     /// chunks are skipped; everything no longer wanted is cancelled.
     pub fn set_requests(&mut self, chunks: &[(i32, i32, i32)]) {

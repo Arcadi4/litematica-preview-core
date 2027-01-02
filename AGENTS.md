@@ -62,6 +62,6 @@ Remove both once a regression test passes without the workaround.
   until the parser bounds actual decompressed bytes.
 - `nucleation` keeps chunk NBT parsing private. Drop Anvil record reframing
   when it exposes a bounded chunk decoder.
-- Region sessions index files only at open. Reopen to see new regions until
-  sessions support rescanning. Separate entity `.mca` files aren't merged
+- Region sessions don't notice rewritten files. Reopen to read changed blocks
+  until sessions support rescanning. Separate entity `.mca` files aren't merged
   with terrain, and external `.mcc` chunks are skipped.

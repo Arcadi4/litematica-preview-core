@@ -154,6 +154,14 @@ impl RegionFiles {
         )
     }
 
+    /// Drops every source with its header and reader, and indexes `sources` instead.
+    pub(crate) fn replace(&mut self, sources: impl IntoIterator<Item = impl Into<RegionSource>>) {
+        let (mut next, skipped) = Self::open(sources, &self.limits);
+        next.warnings = self.take_warnings();
+        next.warnings.extend(skipped);
+        *self = next;
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.sources.is_empty()
     }
